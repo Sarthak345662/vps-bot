@@ -1,0 +1,26 @@
+# Copy to .env and fill in (the installer does this for you).
+DISCORD_TOKEN=your-bot-token
+OWNER_IDS=123456789012345678          # comma separated Discord user IDs (admins)
+GUILD_ID=0                            # your server ID = slash commands appear instantly (0 = global, up to 1h)
+BOT_NAME=SARTHAK OFFICIAL
+PUBLIC_IP=1.2.3.4                     # public IPv4 users connect to
+SHARED_IPV4=1.2.3.4
+
+# Web panel
+PANEL_ENABLED=1
+PANEL_HOST=0.0.0.0
+PANEL_PORT=8080
+PANEL_URL=http://1.2.3.4:8080
+PANEL_ADMIN_PASSWORD=change-me
+
+# VPS backend
+LXC_ENABLE=1
+PTERO_SAFE=1
+SSH_PORT_MIN=20000
+SSH_PORT_MAX=29999
+PORT_MIN=30000
+PORT_MAX=39999
+MAX_PORTS_USER=5
+RENEW_DAYS=30
+RENEW_COST=2
+RENEW_MAX_DAYS=90

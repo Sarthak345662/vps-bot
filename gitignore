@@ -1,0 +1,8 @@
+# secrets + live data: NEVER commit these
+.env
+vps_db.json
+backups/
+venv/
+__pycache__/
+*.pyc
+*.log

@@ -70,6 +70,12 @@ GUILD_ID = int(os.getenv("GUILD_ID", "0") or 0)
 # CLEAR_GLOBAL=1 -> after guild sync, remove global commands (avoid duplicates).
 CLEAR_GLOBAL = os.getenv("CLEAR_GLOBAL", "").strip().lower() in ("1", "true", "yes", "on")
 DB_FILE = "vps_db.json"
+# VPS_ENGINE: "lxc" = every new VPS is an LXC/Incus system container (systemd + Docker inside).
+#             Falls back to Docker automatically on a node that has no LXC. "docker" = never use LXC.
+VPS_ENGINE = os.getenv("VPS_ENGINE", "lxc").strip().lower()
+LXC_BIN_ENV = os.getenv("LXC_BIN", "").strip()            # force "lxc" or "incus" (default: auto-detect)
+BOT_IMAGE_URL = os.getenv("BOT_IMAGE_URL", "").strip()    # side picture in every embed (default: the bot's avatar)
+SNAP_MAX = int(os.getenv("SNAP_MAX", "3"))                # max snapshots per VPS
 
 # Nodes now come from /add_node (no fake NODE1..5). These are just /add_node default specs.
 NODE_DEFAULTS = {"ram": "4g", "cpus": "2", "disk": "20g", "invites": 12}
@@ -93,6 +99,26 @@ intents = discord.Intents.default()
 intents.message_content = True   # turn ON "Message Content Intent" in Developer Portal
 intents.members = True    # turn ON "Server Members Intent" in Developer Portal
 intents.invites = True
+
+
+BOT_AVATAR = {"url": None}
+_OrigEmbed = discord.Embed
+
+
+class BotEmbed(_OrigEmbed):
+    """Every embed the bot sends shows the bot's picture on the side (thumbnail)."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        url = BOT_AVATAR["url"] or BOT_IMAGE_URL
+        if url:
+            try:
+                self.set_thumbnail(url=url)
+            except Exception:
+                pass
+
+
+discord.Embed = BotEmbed
 
 
 class VpsBot(discord.Client):
@@ -130,22 +156,33 @@ class VpsBot(discord.Client):
 
 bot = VpsBot(intents=intents, status=discord.Status.dnd,
              activity=discord.Activity(type=discord.ActivityType.watching, name="☁️ Legacy Cloud V1"))
-tree = app_commands.CommandTree(bot)
-
-# ---- Bot photo on the side (thumbnail) of EVERY embed the bot sends ----
-# BOT_IMAGE_URL in .env = custom picture. Empty = the bot's own avatar (set in on_ready).
-BOT_ICON = os.getenv("BOT_IMAGE_URL", "").strip()
-_orig_embed_to_dict = discord.Embed.to_dict
+class _SilentCheck(app_commands.CheckFailure):
+    """Check failed AND the user was already told why (no second message)."""
 
 
-def _embed_to_dict_with_icon(self, *a, **k):
-    d = _orig_embed_to_dict(self, *a, **k)
-    if BOT_ICON and "thumbnail" not in d:
-        d["thumbnail"] = {"url": BOT_ICON}
-    return d
+class ZenithTree(app_commands.CommandTree):
+    async def interaction_check(self, interaction):
+        try:
+            db = load()
+            if is_admin(interaction):
+                return True
+            if db.get("maintenance"):
+                await interaction.response.send_message(
+                    "🛠️ The bot is in **maintenance mode**. Please try again later.", ephemeral=True)
+                raise _SilentCheck()
+            b = (db.get("blocked") or {}).get(str(interaction.user.id))
+            if b is not None:
+                await interaction.response.send_message(
+                    f"⛔ You are blocked from using this bot.{(' Reason: ' + b) if b else ''}", ephemeral=True)
+                raise _SilentCheck()
+        except _SilentCheck:
+            raise
+        except Exception as ex:
+            print("interaction_check error:", ex)
+        return True
 
 
-discord.Embed.to_dict = _embed_to_dict_with_icon
+tree = ZenithTree(bot)
 
 
 # ---------------- DB ----------------
@@ -415,7 +452,8 @@ def find_node(db, key):
 async def sh(*cmd, timeout=300):
     try:
         proc = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+            *cmd, stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
     except FileNotFoundError:
         return 127, f"{cmd[0]}: command not found"
     try:
@@ -439,10 +477,23 @@ import urllib.request
 
 _be = os.getenv("VPS_BACKEND", "").lower()
 USE_DOCKER = _be == "docker" or (_be != "local" and shutil.which("docker") is not None)
-# LXC (LXD): every new VPS becomes a real system container (nesting ON) so Docker works inside it.
-# LXC_ENABLE=0 in .env turns it off. Nodes without LXD automatically keep the old Docker backend.
-LXC_ENABLE = os.getenv("LXC_ENABLE", "1").strip().lower() in ("1", "true", "yes", "on")
-USE_LXC = bool(LXC_ENABLE and (_be == "lxc" or (_be not in ("docker", "local") and shutil.which("lxc") is not None)))
+
+def _detect_lxc_local():
+    if VPS_ENGINE == "docker":
+        return None
+    for b in ([LXC_BIN_ENV] if LXC_BIN_ENV else ["incus", "lxc"]):
+        if not shutil.which(b):
+            continue
+        try:
+            r = subprocess.run([b, "info"], capture_output=True, timeout=25, stdin=subprocess.DEVNULL)
+            if r.returncode == 0:
+                return b
+        except Exception:
+            pass
+    return None
+
+
+LXC_LOCAL_BIN = _detect_lxc_local()
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 VPS_DIR = os.path.join(BASE_DIR, "vps_data")
@@ -565,7 +616,7 @@ def _register_node(db, node, specs, label, conn, info, dockerv, interaction):
     save(db)
     if conn is not None:
         _CONNS[nid] = conn
-    if node.get("type") == "ssh" or USE_DOCKER or USE_LXC:
+    if node.get("type") == "ssh" or USE_DOCKER or LXC_LOCAL_BIN:
         _bg(_prewarm(nid))
     return node
 
@@ -650,7 +701,7 @@ def _uptime_path(cid, nid=None):
 
 async def _write_uptime(cid, nid=None, seconds=0):
     """Write a fake /proc/uptime: '<uptime_seconds> <idle_seconds>'."""
-    if _cid_lxc(cid):   # LXC containers have their own real /proc/uptime
+    if _is_lxc(cid):
         return
     seconds = max(0, int(seconds))
     await put_file(nid, _uptime_path(cid, nid), f"{seconds}.00 {seconds * 0.9:.2f}\n")
@@ -673,6 +724,8 @@ async def _uptime_loop(cid, nid=None):
 
 def _start_uptime(cid, nid=None):
     _stop_uptime(cid)
+    if _is_lxc(cid):
+        return
     _UPTIME_TASKS[cid] = _bg(_uptime_loop(cid, nid))
 
 
@@ -944,6 +997,8 @@ def _protos(proto):
 
 async def _container_ip(nid, cid):
     """Private IP of a running container (needed for DNAT)."""
+    if _is_lxc(cid):
+        return await _lxc_ip(nid, cid)
     rc, out = await dsh(nid, "docker", "inspect", "-f",
                         "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}",
                         cid, timeout=30)
@@ -961,38 +1016,18 @@ async def _pf_run(nid, body):
 
 
 async def _pf_rebuild(nid):
-    db = load()
-    nkey = str(nid or "")
-    mine = {c: v for c, v in db["vps"].items() if str(v.get("node_id") or "") == nkey}
-    lx = [c for c, v in mine.items() if v.get("backend") == "lxc"]
-    other = [c for c, v in mine.items() if v.get("backend") != "lxc"]
-    warn = None
-    if lx:
-        ok, w = await _pf_rebuild_lxc(nid, lx)
-        if not ok:
-            return False, w
-        warn = w
-    if (other and _docker_on(nid)) or not lx:
-        ok, w = await _pf_rebuild_docker(nid)
-        if not ok:
-            return False, w
-        warn = warn or w
-    return True, warn
-
-
-async def _pf_rebuild_docker(nid):
     """Recreate ALL port-forward rules for one node from the DB.
 
     Rebuilding (instead of patching single rules) makes this idempotent and
     fixes container IP changes after a restart.
     """
-    if not _docker_on(nid):
-        return False, "Port forwarding needs Docker mode (local sshx VPS has no container)."
+    if not (_docker_on(nid) or _node_lxc(nid)):
+        return False, "Port forwarding needs Docker or LXC mode (local sshx VPS has no container)."
     db = load()
     nkey = str(nid or "")
     entries = []
     for cid, v in db["vps"].items():
-        if str(v.get("node_id") or "") != nkey or v.get("backend") == "lxc":
+        if str(v.get("node_id") or "") != nkey:
             continue
         for p in ports_of(v):
             entries.append((cid, p))
@@ -1458,129 +1493,122 @@ async def _docker_create(plan):
     return cid, None
 
 
-# ---------- LXC (LXD) backend ----------
-import math
-
+# =====================================================
+#              LXC / INCUS ENGINE (default)
+# =====================================================
+VM_ENGINE = {}          # cid -> "lxc" while a VPS is being created
+_LXC_READY = set()
+_LXC_LOCKS = {}
 LXC_IMAGES = {
-    "ubuntu24": "ubuntu:24.04",
-    "ubuntu22": "ubuntu:22.04",
-    "ubuntu20": "ubuntu:20.04",
+    "ubuntu24": "images:ubuntu/24.04",
+    "ubuntu22": "images:ubuntu/22.04",
+    "ubuntu20": "images:ubuntu/20.04",
     "debian12": "images:debian/12",
     "debian11": "images:debian/11",
 }
-LXC_STATS_CMD = "echo Load: $(cut -d' ' -f1 /proc/loadavg) RAM: $(free -m | awk '/Mem:/{printf \"%s/%s MB\", $3, $2}')"
+_SAFE_HOST = re.sub(r"[^A-Za-z0-9-]", "-", VPS_HOSTNAME).strip("-")[:63] or "vps"
 
-# Runs ONCE inside the base image: packages + sshd + sshx + Docker.
-LXC_SETUP = "\n".join([
-    "export DEBIAN_FRONTEND=noninteractive",
-    "for i in $(seq 1 40); do getent hosts archive.ubuntu.com >/dev/null 2>&1 || getent hosts deb.debian.org >/dev/null 2>&1 && break; sleep 3; done",
-    "apt-get update -qq || exit 11",
-    "apt-get install -y -qq curl ca-certificates procps sudo nano htop git openssh-server iproute2 iputils-ping || exit 12",
-    "(apt-get install -y -qq docker.io || apt-get install -y -qq docker-ce) >/dev/null 2>&1 || true",
-    "curl -sSf https://sshx.io/get | sh || exit 13",
-    "mkdir -p /run/sshd /etc/ssh/sshd_config.d",
-    "echo 'PermitRootLogin yes' > /etc/ssh/sshd_config.d/00-root.conf",
-    "echo 'PasswordAuthentication yes' >> /etc/ssh/sshd_config.d/00-root.conf",
-    "sed -i -E 's/^[[:space:]]*(PasswordAuthentication|PermitRootLogin)[[:space:]]+(no|prohibit-password|without-password)/\\1 yes/' /etc/ssh/sshd_config.d/*.conf /etc/ssh/sshd_config 2>/dev/null || true",
-    "echo 'PermitRootLogin yes' >> /etc/ssh/sshd_config",
-    "echo 'PasswordAuthentication yes' >> /etc/ssh/sshd_config",
-    f"echo 'PS1=\"root@{VPS_HOSTNAME}:\\w# \"' >> /root/.bashrc",
-    f"echo 'export HOSTNAME={VPS_HOSTNAME}' >> /root/.bashrc",
-    "systemctl enable ssh >/dev/null 2>&1 || systemctl enable sshd >/dev/null 2>&1 || true",
-    "systemctl enable docker >/dev/null 2>&1 || true",
-    "true",
-])
-
-# Runs INSIDE a VPS: Ubuntu cloud images ship 60-cloudimg-settings.conf with "PasswordAuthentication no", and sshd
-# uses the FIRST value it reads, so our old 99-root.conf lost. This makes password + root login really work (Termius etc).
-_SSH_FIX = (
-    "mkdir -p /run/sshd /etc/ssh/sshd_config.d; "
-    "printf 'PermitRootLogin yes\\nPasswordAuthentication yes\\n' > /etc/ssh/sshd_config.d/00-root.conf; "
-    "sed -i -E 's/^[[:space:]]*(PasswordAuthentication|PermitRootLogin)[[:space:]]+(no|prohibit-password|without-password)/\\1 yes/' "
-    "/etc/ssh/sshd_config.d/*.conf /etc/ssh/sshd_config 2>/dev/null; "
-    "command -v sshd >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq openssh-server) >/dev/null 2>&1; "
-)
-
-# Runs INSIDE a VPS: if DNS is broken (nothing can download: sshx, panel, wings...), add public resolvers.
-_NET_FIX = (
-    "getent hosts github.com >/dev/null 2>&1 || { "
-    "mkdir -p /etc/systemd/resolved.conf.d; "
-    "printf '[Resolve]\\nDNS=1.1.1.1 8.8.8.8\\nFallbackDNS=9.9.9.9\\n' > /etc/systemd/resolved.conf.d/99-fallback.conf; "
-    "systemctl restart systemd-resolved >/dev/null 2>&1 || { rm -f /etc/resolv.conf; "
-    "printf 'nameserver 1.1.1.1\\nnameserver 8.8.8.8\\n' > /etc/resolv.conf; }; }; "
-)
-# Runs INSIDE a VPS: re-install sshx if it is missing (e.g. base image built while offline).
-_SSHX_INSTALL = "command -v sshx >/dev/null 2>&1 || (curl -sSf https://sshx.io/get | sh) >/dev/null 2>&1; "
-# Runs INSIDE a VPS: if Docker cannot start (overlay2 not supported on a 'dir' pool), fall back to vfs.
-_DOCKER_FIX = (
-    "(systemctl enable --now docker >/dev/null 2>&1; sleep 2; "
-    "command -v docker >/dev/null 2>&1 && ! docker info >/dev/null 2>&1 && { "
-    "mkdir -p /etc/docker; echo '{\"storage-driver\":\"vfs\"}' > /etc/docker/daemon.json; "
-    "systemctl restart docker >/dev/null 2>&1; }; true)"
-)
-
-# Runs on the HOST: repairs a half-initialised LXD (default profile without root disk and/or network).
-# Fixes: "Failed getting root disk: No root device could be found" and "instance doesn't have any network attached".
-_LXC_HEAL = (
-    "export PATH=$PATH:/snap/bin; "
-    "lxc storage list --format csv 2>/dev/null | grep -q . || lxc storage create default dir >/dev/null 2>&1; "
-    "P=$(lxc storage list --format csv 2>/dev/null | head -n1 | cut -d, -f1); "
-    "lxc profile device list default 2>/dev/null | grep -qx root || "
-    "{ [ -n \"$P\" ] && lxc profile device add default root disk path=/ pool=\"$P\" >/dev/null 2>&1; }; "
-    "command -v dnsmasq >/dev/null 2>&1 || [ -d /snap/lxd ] || { "
-    "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq dnsmasq-base >/dev/null 2>&1; "
-    "systemctl restart lxd >/dev/null 2>&1; sleep 3; }; "
-    "lxc profile device list default 2>/dev/null | grep -qx eth0 || { "
-    "lxc network show lxdbr0 >/dev/null 2>&1 || lxc network create lxdbr0 ipv6.address=none >/dev/null 2>&1; "
-    "lxc profile device add default eth0 nic network=lxdbr0 name=eth0 >/dev/null 2>&1; }; "
-    "sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1; "
-    "lxc network set lxdbr0 ipv4.nat true >/dev/null 2>&1; "
-    "if iptables -L DOCKER-USER -n >/dev/null 2>&1; then "
-    "iptables -C DOCKER-USER -i lxdbr0 -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER -i lxdbr0 -j ACCEPT; "
-    "iptables -C DOCKER-USER -o lxdbr0 -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER -o lxdbr0 -j ACCEPT; fi; "
-    "true"
-)
-
-# Runs on the HOST: installs + initialises LXD and keeps Docker (if present) from blocking lxdbr0 traffic.
-_LXD_INSTALL = (
-    "export DEBIAN_FRONTEND=noninteractive; "
-    "if ! command -v lxc >/dev/null 2>&1 && [ ! -x /snap/bin/lxc ]; then "
-    "(command -v snap >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq snapd)) >/dev/null 2>&1; "
-    "snap install lxd >/dev/null 2>&1 || apt-get install -y -qq lxd >/dev/null 2>&1; fi; "
-    "[ -x /snap/bin/lxc ] && ln -sf /snap/bin/lxc /usr/local/bin/lxc; "
-    "[ -x /snap/bin/lxd ] && ln -sf /snap/bin/lxd /usr/local/bin/lxd; "
-    "(lxc list >/dev/null 2>&1 || lxd init --auto >/dev/null 2>&1); "
-    "lxc network set lxdbr0 ipv6.address none >/dev/null 2>&1; "
-    "cat > /etc/systemd/system/lxd-docker-fix.service <<'EOF'\n"
-    "[Unit]\nAfter=docker.service network-online.target\n"
-    "[Service]\nType=oneshot\nRemainAfterExit=yes\n"
-    "ExecStart=/bin/sh -c 'iptables -C DOCKER-USER -i lxdbr0 -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER -i lxdbr0 -j ACCEPT; "
-    "iptables -C DOCKER-USER -o lxdbr0 -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER -o lxdbr0 -j ACCEPT; true'\n"
-    "[Install]\nWantedBy=multi-user.target\nEOF\n"
-    "(systemctl daemon-reload; systemctl enable --now lxd-docker-fix) >/dev/null 2>&1; "
-    + _LXC_HEAL + "; "
-    "lxc list >/dev/null 2>&1"
-)
+# Built ONCE per node/OS, published as a local image; every new VPS is cloned from it in seconds.
+LXC_SETUP = r"""
+set -e
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y -qq curl ca-certificates procps sudo nano vim htop git wget unzip zip tar openssh-server openssh-client iproute2 iputils-ping net-tools dnsutils cron gnupg lsb-release
+(apt-get install -y -qq docker.io || curl -fsSL https://get.docker.com | sh)
+command -v docker >/dev/null
+curl -sSf https://sshx.io/get | sh
+mkdir -p /run/sshd /etc/ssh/sshd_config.d
+printf 'PermitRootLogin yes\nPasswordAuthentication yes\n' > /etc/ssh/sshd_config.d/99-root.conf
+grep -q '^PermitRootLogin yes' /etc/ssh/sshd_config || echo 'PermitRootLogin yes' >> /etc/ssh/sshd_config
+grep -q '^PasswordAuthentication yes' /etc/ssh/sshd_config || echo 'PasswordAuthentication yes' >> /etc/ssh/sshd_config
+systemctl enable ssh >/dev/null 2>&1 || systemctl enable sshd >/dev/null 2>&1 || true
+systemctl enable docker >/dev/null 2>&1 || true
+echo 'PS1="root@__HOST__:\w# "' >> /root/.bashrc
+echo 'export HOSTNAME=__HOST__' >> /root/.bashrc
+apt-get clean
+""".replace("__HOST__", _SAFE_HOST)
 
 
-def _lname(cid):
-    return f"v{cid}"   # LXD instance names must not start with a digit
+def _is_lxc(cid):
+    if VM_ENGINE.get(cid) == "lxc":
+        return True
+    return (load()["vps"].get(cid) or {}).get("engine") == "lxc"
 
 
 def _node_lxc(nid):
+    """Does this node run VPS as LXC containers?"""
+    if VPS_ENGINE == "docker":
+        return False
     n = _node(nid)
     if n and n.get("type") == "ssh":
-        return bool(LXC_ENABLE and (n.get("info") or {}).get("lxc"))
-    return bool(USE_LXC)
+        return bool(n.get("lxc"))
+    return bool(LXC_LOCAL_BIN)
 
 
-def _cid_lxc(cid):
-    return (load()["vps"].get(cid) or {}).get("backend") == "lxc"
+def _lxc_bin(nid):
+    n = _node(nid)
+    if n and n.get("type") == "ssh":
+        return n.get("lxc_bin") or "lxc"
+    return LXC_LOCAL_BIN or "lxc"
 
 
-async def _lxc_wait(nid, ln, tries=20):
-    for _i in range(tries):
-        rc, _o = await dsh(nid, "lxc", "exec", ln, "--", "true", timeout=30)
+def _engine_name(v):
+    if (v or {}).get("engine") == "lxc":
+        return "LXC (systemd + Docker inside)"
+    if _docker_on((v or {}).get("node_id")):
+        return "Docker"
+    return "Local"
+
+
+async def lx(nid, *args, timeout=300):
+    """Run the lxc/incus client on the node that owns a VPS."""
+    return await dsh(nid, _lxc_bin(nid), *args, timeout=timeout)
+
+
+async def lxx(nid, cid, script, timeout=300):
+    """Run a bash script INSIDE an LXC VPS."""
+    return await lx(nid, "exec", cid, "--force-noninteractive", "--", "bash", "-c", script, timeout=timeout)
+
+
+def _lx_size(v):
+    """'2g' -> '2048MiB' (LXC wants binary units)."""
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)([mgt])", str(v).strip().lower())
+    if not m:
+        return str(v)
+    mib = int(float(m.group(1)) * {"m": 1, "g": 1024, "t": 1024 * 1024}[m.group(2)])
+    return f"{max(mib, 64)}MiB"
+
+
+def _lx_cpu_cfg(c, nid=None):
+    """['-c', 'limits.cpu=N'] or a CPU-time allowance for fractional CPUs."""
+    try:
+        f = float(_cpu_cap(c, nid))
+    except Exception:
+        f = 1.0
+    if f <= 0:
+        f = 1.0
+    if f < 1:
+        return ["-c", f"limits.cpu.allowance={max(5, int(f * 100))}ms/100ms"]
+    n = int(f) + (1 if f > int(f) else 0)
+    return ["-c", f"limits.cpu={n}"]
+
+
+def _lxc_alias(os_key):
+    return f"zenith-base-{os_key if os_key in OS_CHOICES else DEFAULT_OS}"
+
+
+async def _lxc_wait_ready(nid, cid, tries=30):
+    for _ in range(tries):
+        rc, _out = await lx(nid, "exec", cid, "--force-noninteractive", "--", "true", timeout=30)
+        if rc == 0:
+            return True
+        await asyncio.sleep(1)
+    return False
+
+
+async def _lxc_wait_net(nid, cid, tries=45):
+    for _ in range(tries):
+        rc, _out = await lxx(nid, cid, "getent hosts github.com >/dev/null 2>&1", timeout=30)
         if rc == 0:
             return True
         await asyncio.sleep(2)
@@ -1588,158 +1616,306 @@ async def _lxc_wait(nid, ln, tries=20):
 
 
 async def _lxc_ensure_base_image(os_key=None, nid=None):
-    # Built once per node (a few minutes). After that every deploy/rebuild takes seconds.
-    os_key = os_key if os_key in LXC_IMAGES else DEFAULT_OS
-    tag = f"sarthak-lxc-{os_key}"
-    key = (str(nid or ""), "lxc:" + tag)
-    if key in _READY_IMAGES:
+    """Build the base image once. Returns an error string or None."""
+    os_key = os_key if os_key in OS_CHOICES else DEFAULT_OS
+    alias = _lxc_alias(os_key)
+    key = (str(nid or ""), alias)
+    if key in _LXC_READY:
         return None
-    lock = _IMG_LOCKS.setdefault("lxc" + str(nid or ""), asyncio.Lock())
+    lock = _LXC_LOCKS.setdefault(str(nid or ""), asyncio.Lock())
     async with lock:
-        if key in _READY_IMAGES:
+        if key in _LXC_READY:
             return None
-        rc, out = await dsh(nid, "lxc", "image", "show", tag, timeout=60)
+        rc, _out = await lx(nid, "image", "show", alias, timeout=60)
         if rc == 0:
-            _READY_IMAGES.add(key)
+            _LXC_READY.add(key)
             return None
-        # Repair default profile (root disk + network) before launching anything.
-        await dsh(nid, "bash", "-c", _LXC_HEAL, timeout=120)
-        tmp = "b" + secrets.token_hex(4)
-        rc, out = await dsh(nid, "lxc", "launch", LXC_IMAGES[os_key], tmp, "-c", "security.nesting=true", timeout=900)
+        tmp = "zbuild-" + secrets.token_hex(3)
+        rc, out = await lx(nid, "launch", LXC_IMAGES[os_key], tmp, "-c", "security.nesting=true", timeout=900)
         if rc != 0:
-            await dsh(nid, "lxc", "delete", tmp, "--force")
+            await lx(nid, "delete", tmp, "--force")
             return out[-1500:]
-        if not await _lxc_wait(nid, tmp, 40):
-            await dsh(nid, "lxc", "delete", tmp, "--force")
-            return "Base container did not start in time. Check `lxc list` and `lxc profile show default` on the node."
-        rc, out = await dsh(nid, "lxc", "exec", tmp, "--", "bash", "-c", LXC_SETUP, timeout=1500)
-        if rc != 0:
-            await dsh(nid, "lxc", "delete", tmp, "--force")
-            hint = ""
-            if rc in (11, 12):
-                hint = ("\nHint: the container has no internet. Check `lxc profile show default` has an eth0 NIC on lxdbr0, "
-                        "and if Docker is installed run: iptables -I DOCKER-USER -i lxdbr0 -j ACCEPT; "
-                        "iptables -I DOCKER-USER -o lxdbr0 -j ACCEPT")
-            return f"Base image setup failed (exit {rc}):\n{out[-1200:]}{hint}"
-        await dsh(nid, "lxc", "stop", tmp, "--force", timeout=120)
-        rc, out = await dsh(nid, "lxc", "publish", tmp, "--alias", tag, timeout=900)
-        await dsh(nid, "lxc", "delete", tmp, "--force")
-        if rc != 0:
-            return out[-1500:]
-        _READY_IMAGES.add(key)
+        try:
+            if not await _lxc_wait_ready(nid, tmp, 40) or not await _lxc_wait_net(nid, tmp):
+                return "The new container has no network (check the host firewall / `docker` FORWARD rules)."
+            rc, out = await lxx(nid, tmp, LXC_SETUP, timeout=1800)
+            if rc != 0:
+                return out[-1500:]
+            rc, out = await lx(nid, "publish", tmp, "--alias", alias, "--force", timeout=900)
+            if rc != 0:
+                return out[-1500:]
+        finally:
+            await lx(nid, "delete", tmp, "--force")
+        _LXC_READY.add(key)
         return None
 
 
-async def _ensure_image(os_key, nid, backend=None):
-    if backend == "lxc":
-        return await _lxc_ensure_base_image(os_key, nid)
-    return await _docker_ensure_base_image(os_key, nid)
+async def _lxc_post_boot(nid, cid):
+    pw = (VM_SSH.get(cid) or {}).get("ssh_pass")
+    parts = [f"hostnamectl set-hostname {_SAFE_HOST} 2>/dev/null || hostname {_SAFE_HOST}",
+             f"grep -q ' {_SAFE_HOST}$' /etc/hosts || echo '127.0.1.1 {_SAFE_HOST}' >> /etc/hosts",
+             "mkdir -p /run/sshd"]
+    if pw:
+        parts.append(f"echo root:{pw} | chpasswd")
+    parts.append("(systemctl restart ssh || systemctl restart sshd || service ssh restart) >/dev/null 2>&1 || true")
+    await lxx(nid, cid, "; ".join(parts), timeout=90)
+    rc, _out = await lxx(
+        nid, cid, "systemctl enable --now docker >/dev/null 2>&1; "
+                  "for i in 1 2 3 4 5 6 7 8 9 10; do docker info >/dev/null 2>&1 && exit 0; sleep 2; done; exit 1",
+        timeout=120)
+    if rc != 0:
+        VM_NOTES[cid] = (VM_NOTES.get(cid, "") + " Docker could not start inside this VPS "
+                         "(host kernel/AppArmor) - run `/install docker` later.").strip()
 
 
 async def _lxc_create(plan):
     nid = plan.get("node_id")
-    await dsh(nid, "bash", "-c", _LXC_HEAL, timeout=120)
     err = await _lxc_ensure_base_image(plan.get("os"), nid)
     if err:
-        return None, f"LXC base image build fail:\n{err}"
-    os_key = plan.get("os") if plan.get("os") in LXC_IMAGES else DEFAULT_OS
-    tag = f"sarthak-lxc-{os_key}"
+        return None, f"LXC base image build failed:\n{err}"
     cid = plan.get("cid") or secrets.token_hex(6)
-    ln = _lname(cid)
-    await _ssh_args(cid, dict(plan, ssh=True), nid)   # reserves an SSH port + password in VM_SSH
-    try:
-        cpu = max(1, math.ceil(float(_cpu_cap(plan["cpus"], nid))))
-    except Exception:
-        cpu = 1
-    base = ["lxc", "launch", tag, ln,
-            "-c", f"limits.memory={_nice_size(plan['ram'])}", "-c", f"limits.cpu={cpu}",
-            "-c", "security.nesting=true",
-            "-c", "security.syscalls.intercept.mknod=true", "-c", "security.syscalls.intercept.setxattr=true",
-            "-c", "boot.autostart=true"]
+    await _ssh_args(cid, plan, nid)      # only reserves an SSH port + password (VM_SSH)
+    base = ["init", _lxc_alias(plan.get("os")), cid, "-c", "security.nesting=true", "-c", "boot.autostart=true",
+            "-c", f"limits.memory={_lx_size(plan['ram'])}"] + _lx_cpu_cfg(plan["cpus"], nid)
     disk = plan.get("disk")
-    rc, out = await dsh(nid, *base, "-d", f"root,size={_nice_size(disk)}", timeout=300) if disk else await dsh(nid, *base, timeout=300)
-    if rc != 0 and disk:
-        # Storage pool without quota support (e.g. dir) -> create without a disk limit
-        await dsh(nid, "lxc", "delete", ln, "--force")
-        rc, out = await dsh(nid, *base, timeout=300)
-        if rc == 0:
-            VM_NOTES[cid] = "Disk limit is only a label (this host's storage pool has no quota support)."
+    if disk:
+        rc, out = await lx(nid, *base, "-d", f"root,size={_lx_size(disk)}", timeout=300)
+        if rc != 0:   # storage pool without quota support -> create without a disk limit
+            await lx(nid, "delete", cid, "--force")
+            VM_NOTES[cid] = "Disk limit is only a label (the LXC storage pool has no quota support)."
+            rc, out = await lx(nid, *base, timeout=300)
+    else:
+        rc, out = await lx(nid, *base, timeout=300)
     if rc != 0:
         _drop_ssh(cid, nid)
         return None, out[:1500]
-    await _lxc_wait(nid, ln)
-    s = VM_SSH.get(cid)
-    setup = (_NET_FIX + f"hostnamectl set-hostname {VPS_HOSTNAME} 2>/dev/null || hostname {VPS_HOSTNAME}; "
-             f"echo {VPS_HOSTNAME} > /etc/hostname; mkdir -p /run/sshd; ")
-    if s:
-        setup += _SSH_FIX
-        setup += (f"echo root:{s['ssh_pass']} | chpasswd; "
-                  "(systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || /usr/sbin/sshd); ")
-    setup += _DOCKER_FIX
-    await dsh(nid, "lxc", "exec", ln, "--", "bash", "-c", setup, timeout=120)
-    if s:
-        rc, out = await dsh(nid, "lxc", "config", "device", "add", ln, "ssh", "proxy",
-                            f"listen=tcp:0.0.0.0:{s['ssh_port']}", "connect=tcp:127.0.0.1:22")
-        if rc != 0:
-            await dsh(nid, "lxc", "delete", ln, "--force")
-            _drop_ssh(cid, nid)
-            return None, f"SSH port mapping failed:\n{out[:800]}"
+    for k, val in (("security.syscalls.intercept.mknod", "true"),
+                   ("security.syscalls.intercept.setxattr", "true"),
+                   ("limits.processes", "4096")):
+        await lx(nid, "config", "set", cid, f"{k}={val}")        # best effort
+    if cid in VM_SSH:
+        await lx(nid, "config", "device", "add", cid, "sshport", "proxy",
+                 f"listen=tcp:0.0.0.0:{VM_SSH[cid]['ssh_port']}", "connect=tcp:127.0.0.1:22")
+    rc, out = await lx(nid, "start", cid, timeout=180)
+    if rc != 0:
+        _, log = await lx(nid, "info", cid, "--show-log")
+        await lx(nid, "delete", cid, "--force")
+        _drop_ssh(cid, nid)
+        return None, f"{out}\n{log}"[-1500:]
+    if await _lxc_wait_ready(nid, cid, 40):
+        await _lxc_post_boot(nid, cid)
+    else:
+        VM_NOTES[cid] = "VPS started but did not answer yet - give it a minute."
     return cid, None
 
 
-async def _pf_rebuild_lxc(nid, cids):
-    # Port forwarding for LXC VPS = LXD proxy devices (no iptables needed)
-    db = load()
-    skipped = []
-    for cid in cids:
-        ln = _lname(cid)
-        rc, out = await dsh(nid, "lxc", "config", "device", "list", ln, timeout=60)
-        if rc != 0:
-            skipped.append(cid)
-            continue
-        for d in out.split():
-            if d.startswith("pf"):
-                await dsh(nid, "lxc", "config", "device", "remove", ln, d, timeout=60)
-        for p in ports_of(db["vps"].get(cid) or {}):
-            for proto in _protos(p["proto"]):
-                rc, out = await dsh(nid, "lxc", "config", "device", "add", ln, f"pf{p['host']}{proto}", "proxy",
-                                    f"listen={proto}:0.0.0.0:{p['host']}",
-                                    f"connect={proto}:127.0.0.1:{p['container']}", timeout=60)
-                if rc != 0:
-                    return False, out[:800]
-    if skipped:
-        return True, "⚠️ Some VPS were not reachable: " + ", ".join(sorted(set(skipped)))
-    return True, None
+async def _lxc_state(nid, cid):
+    rc, out = await lx(nid, "list", f"^{cid}$", "-c", "s", "--format", "csv", timeout=40)
+    return rc == 0 and "RUNNING" in out.upper()
 
 
-async def _enable_lxc(n):
-    # Install/enable LXD on a node dict (None = this bot machine). Returns (ok, output_tail).
-    global USE_LXC
-    rc, out = await node_exec(n, ["bash", "-c", _LXD_INSTALL], timeout=900)
-    if rc == 0:
-        if n and n.get("type") == "ssh":
-            db = load()
-            cur = db["nodes"].get(str(n["id"]))
-            if cur is not None:
-                cur.setdefault("info", {})["lxc"] = True
-                save(db)
-        else:
-            USE_LXC = True
-        _bg(_prewarm(n["id"] if n else None))
-    return rc == 0, out[-700:]
+async def _lxc_ip(nid, cid):
+    rc, out = await lx(nid, "list", f"^{cid}$", "-c", "4", "--format", "csv", timeout=40)
+    if rc != 0:
+        return None
+    ips = re.findall(r"(\d+\.\d+\.\d+\.\d+)\s*\((?:eth\d|en\w+)\)", out) or re.findall(r"(\d+\.\d+\.\d+\.\d+)", out)
+    return ips[0] if ips else None
 
 
-async def _vps_exec(cid, script, timeout=600):
+async def _lxc_resize(cid, v, tier):
+    """Live RAM / CPU / disk change. Returns an error string or None."""
+    nid = v.get("node_id")
+    rc, out = await lx(nid, "config", "set", cid, f"limits.memory={_lx_size(tier['ram'])}")
+    if rc != 0:
+        return f"memory resize failed: {out[-300:]}"
+    key, val = _lx_cpu_cfg(tier["cpus"], nid)[1].split("=", 1)
+    await lx(nid, "config", "unset", cid, "limits.cpu.allowance" if key == "limits.cpu" else "limits.cpu")
+    rc, out = await lx(nid, "config", "set", cid, f"{key}={val}")
+    if rc != 0:
+        return f"cpu resize failed: {out[-300:]}"
+    sz = _lx_size(tier["disk"])
+    rc, _out = await lx(nid, "config", "device", "set", cid, "root", f"size={sz}")
+    if rc != 0:
+        await lx(nid, "config", "device", "override", cid, "root", f"size={sz}")   # label-only pools may refuse
+    return None
+
+
+async def _lxc_vm_start(cid):
     nid = _nid_of(cid)
-    if _cid_lxc(cid):
-        return await dsh(nid, "lxc", "exec", _lname(cid), "--", "bash", "-c", script, timeout=timeout)
-    return await dsh(nid, "docker", "exec", cid, "bash", "-c", script, timeout=timeout)
+    await lx(nid, "start", cid, timeout=180)       # "already running" is fine
+    if ports_of(load()["vps"].get(cid) or {}):
+        await _pf_rebuild(nid)
+    db = load()
+    if cid in db["vps"]:
+        db["vps"][cid]["started_at"] = int(time.time())
+        save(db)
+    _bg(_refresh_presence(force=True))
+
+
+async def _lxc_vm_stop(cid):
+    nid = _nid_of(cid)
+    await lx(nid, "stop", cid, "--force", timeout=120)
+    db = load()
+    if cid in db["vps"]:
+        db["vps"][cid].pop("started_at", None)
+        save(db)
+    _bg(_refresh_presence(force=True))
+
+
+async def _lxc_vm_restart(cid):
+    nid = _nid_of(cid)
+    rc, _out = await lx(nid, "restart", cid, "--force", timeout=180)
+    if rc != 0:
+        await lx(nid, "start", cid, timeout=180)
+    if ports_of(load()["vps"].get(cid) or {}):
+        await _pf_rebuild(nid)
+    db = load()
+    if cid in db["vps"]:
+        db["vps"][cid]["started_at"] = int(time.time())
+        save(db)
+
+
+async def _lxc_vm_rm(cid):
+    nid = _nid_of(cid)
+    await lx(nid, "delete", cid, "--force", timeout=180)
+
+
+async def _lxc_sshx(cid):
+    nid = _nid_of(cid)
+    await lx(nid, "start", cid, timeout=180)
+    await _lxc_wait_ready(nid, cid, 40)
+    if load()["vps"].get(cid, {}).get("ssh_port"):
+        await lxx(nid, cid, "mkdir -p /run/sshd; systemctl start ssh >/dev/null 2>&1 || service ssh start >/dev/null 2>&1 || true")
+    await lxx(nid, cid, "pkill -x sshx || true; rm -f /tmp/sshx.log")
+    await lxx(nid, cid, "setsid -f bash -c 'nohup sshx -q > /tmp/sshx.log 2>&1' < /dev/null > /dev/null 2>&1 || true")
+    for _ in range(20):
+        await asyncio.sleep(1.5)
+        _, log = await lxx(nid, cid, "cat /tmp/sshx.log 2>/dev/null")
+        m = re.search(r"https://sshx\.io/s/\S+", _ANSI.sub("", log))
+        if m:
+            return m.group(0)
+    return None
+
+
+async def vps_exec(cid, script, timeout=120):
+    """Run a shell script inside a VPS (LXC or Docker). Returns (rc, output)."""
+    v = load()["vps"].get(cid)
+    if not v:
+        return 1, "VPS not found."
+    nid = v.get("node_id")
+    if v.get("engine") == "lxc":
+        return await lxx(nid, cid, script, timeout=timeout)
+    if _docker_on(nid):
+        return await dsh(nid, "docker", "exec", cid, "bash", "-c", script, timeout=timeout)
+    return 1, "This tool is not available for local-mode VPS."
+
+
+# ---- host installer (also used by /sys lxc_setup) ----
+LXC_HOST_SCRIPT = r"""#!/usr/bin/env bash
+# Installs Incus (LXC) on a Debian/Ubuntu host and prepares it for the VPS bot. Run as root.
+set -e
+[ "$(id -u)" = 0 ] || { echo "Run as root."; exit 1; }
+export DEBIAN_FRONTEND=noninteractive
+BIN=""
+command -v incus >/dev/null 2>&1 && BIN=incus
+[ -z "$BIN" ] && command -v lxc >/dev/null 2>&1 && BIN=lxc
+if [ -z "$BIN" ]; then
+  apt-get update -qq
+  apt-get install -y -qq curl ca-certificates gnupg lsb-release iptables btrfs-progs
+  . /etc/os-release
+  if ! apt-get install -y -qq incus >/dev/null 2>&1; then
+    mkdir -p /etc/apt/keyrings
+    curl -fsSL https://pkgs.zabbly.com/key.asc -o /etc/apt/keyrings/zabbly.asc
+    cat > /etc/apt/sources.list.d/zabbly-incus-stable.sources <<EOT
+Enabled: yes
+Types: deb
+URIs: https://pkgs.zabbly.com/incus/stable
+Suites: ${VERSION_CODENAME}
+Components: main
+Architectures: $(dpkg --print-architecture)
+Signed-By: /etc/apt/keyrings/zabbly.asc
+EOT
+    apt-get update -qq
+    apt-get install -y -qq incus
+  fi
+  BIN=incus
+  systemctl enable --now incus >/dev/null 2>&1 || true
+fi
+# kernel bits Docker-inside-LXC needs
+modprobe overlay >/dev/null 2>&1 || true
+modprobe br_netfilter >/dev/null 2>&1 || true
+printf 'overlay\nbr_netfilter\n' > /etc/modules-load.d/zenith-lxc.conf
+echo 'net.ipv4.ip_forward=1' > /etc/sysctl.d/99-zenith-lxc.conf
+sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
+# first-time init (storage pool + bridge)
+if ! $BIN storage list --format csv 2>/dev/null | grep -q .; then
+  if [ "$BIN" = incus ]; then INIT="incus admin init"; else INIT="lxd init"; fi
+  AV=$(df -BG --output=avail /var/lib | tail -1 | tr -dc '0-9'); SZ=$(( AV * 80 / 100 )); [ "$SZ" -gt 2000 ] && SZ=2000; [ "$SZ" -lt 10 ] && SZ=10
+  $INIT --auto --storage-backend btrfs --storage-create-loop "$SZ" >/dev/null 2>&1 || $INIT --auto --storage-backend dir
+fi
+# Docker on the host sets FORWARD to DROP -> let the LXC bridge through
+for BR in incusbr0 lxdbr0; do
+  if ip link show "$BR" >/dev/null 2>&1 && command -v iptables >/dev/null 2>&1; then
+    iptables -N DOCKER-USER >/dev/null 2>&1 || true
+    iptables -C DOCKER-USER -i "$BR" -j ACCEPT >/dev/null 2>&1 || iptables -I DOCKER-USER -i "$BR" -j ACCEPT
+    iptables -C DOCKER-USER -o "$BR" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT >/dev/null 2>&1 || iptables -I DOCKER-USER -o "$BR" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+  fi
+done
+$BIN info >/dev/null 2>&1 && echo "LXC_READY bin=$BIN" || { echo "LXC_FAILED"; exit 1; }
+"""
+
+
+async def _node_detect_lxc(n, conn=None):
+    """Detect a working lxc/incus on a node dict. Returns the binary name or None.
+    Pass `conn` while a node is being set up (id 'tmp') so no second SSH connection is opened."""
+    for b in ([LXC_BIN_ENV] if LXC_BIN_ENV else ["incus", "lxc"]):
+        cmd = ["bash", "-c", f"command -v {b} >/dev/null 2>&1 && {b} info >/dev/null 2>&1 && echo LXC_OK"]
+        try:
+            if conn is not None:
+                rc, out = await _run_on(conn, n, cmd, 40, None)
+            else:
+                rc, out = await node_exec(n, cmd, timeout=40)
+        except Exception:
+            continue
+        if rc == 0 and "LXC_OK" in out:
+            return b
+    return None
+
+
+async def _lxc_redetect_all():
+    """On start: tell every node whether it can run LXC (so old nodes switch automatically)."""
+    global LXC_LOCAL_BIN
+    if VPS_ENGINE == "docker":
+        return
+    try:
+        db = load()
+        changed = False
+        for n in db["nodes"].values():
+            if n.get("type") != "ssh":
+                continue
+            nn = dict(n)
+            nn["id"] = n["id"]
+            b = await _node_detect_lxc(nn)
+            if bool(b) != bool(n.get("lxc")) or (b and n.get("lxc_bin") != b):
+                n["lxc"], n["lxc_bin"] = bool(b), (b or "")
+                changed = True
+        if changed:
+            save(db)
+        if not LXC_LOCAL_BIN:
+            LXC_LOCAL_BIN = _detect_lxc_local()
+    except Exception as ex:
+        print("lxc redetect failed:", ex)
 
 
 # ---------- Unified API (rest of the bot only uses this) ----------
 async def vm_create(plan):
-    if plan.get("backend") == "lxc":
-        return await _lxc_create(plan)
+    nid = plan.get("node_id")
+    eng = plan.get("engine")
+    if eng == "lxc" or (eng is None and _node_lxc(nid)):
+        cid, err = await _lxc_create(plan)
+        if cid:
+            VM_ENGINE[cid] = "lxc"
+        return cid, err
     if _docker_on(plan.get("node_id")):
         return await _docker_create(plan)
     err = await asyncio.to_thread(_ensure_sshx)
@@ -1762,7 +1938,7 @@ async def vm_create(plan):
 async def _ptero_container(nid, cid):
     """True if this container belongs to Pterodactyl (label Service=Pterodactyl).
     Used as a hard guard so the bot can never stop/delete a Wings server."""
-    if not PTERO_SAFE or _cid_lxc(cid):
+    if not PTERO_SAFE:
         return False
     rc, out = await dsh(nid, "docker", "inspect", "-f",
                         '{{ index .Config.Labels "Service" }}', cid, timeout=30)
@@ -1770,10 +1946,10 @@ async def _ptero_container(nid, cid):
 
 
 async def vm_start(cid):
+    if _is_lxc(cid):
+        return await _lxc_vm_start(cid)
     nid = _nid_of(cid)
-    if _cid_lxc(cid):
-        await dsh(nid, "lxc", "start", _lname(cid), timeout=120)
-    elif _docker_on(nid):
+    if _docker_on(nid):
         if await _ptero_container(nid, cid):
             return
         await dsh(nid, "docker", "start", cid)
@@ -1791,10 +1967,10 @@ async def vm_start(cid):
 
 
 async def vm_stop(cid):
+    if _is_lxc(cid):
+        return await _lxc_vm_stop(cid)
     nid = _nid_of(cid)
-    if _cid_lxc(cid):
-        await dsh(nid, "lxc", "stop", _lname(cid), "--force", timeout=120)
-    elif _docker_on(nid):
+    if _docker_on(nid):
         if await _ptero_container(nid, cid):
             return
         await dsh(nid, "docker", "stop", cid)
@@ -1810,10 +1986,10 @@ async def vm_stop(cid):
 
 
 async def vm_restart(cid):
+    if _is_lxc(cid):
+        return await _lxc_vm_restart(cid)
     nid = _nid_of(cid)
-    if _cid_lxc(cid):
-        await dsh(nid, "lxc", "restart", _lname(cid), "--force", timeout=180)
-    elif _docker_on(nid):
+    if _docker_on(nid):
         if await _ptero_container(nid, cid):
             return
         await dsh(nid, "docker", "restart", cid)
@@ -1834,8 +2010,8 @@ async def vm_restart(cid):
 async def vm_rm(cid):
     nid = _nid_of(cid)
     _stop_uptime(cid)
-    if _cid_lxc(cid):
-        await dsh(nid, "lxc", "delete", _lname(cid), "--force", timeout=180)
+    if _is_lxc(cid):
+        await _lxc_vm_rm(cid)
     elif _docker_on(nid):
         if await _ptero_container(nid, cid):
             print(f"🛡️ Refused to delete {cid}: it is a Pterodactyl server.")
@@ -1860,9 +2036,8 @@ async def vm_rm(cid):
 
 async def vm_running(cid):
     nid = _nid_of(cid)
-    if _cid_lxc(cid):
-        rc, out = await dsh(nid, "lxc", "list", f"^{_lname(cid)}$", "-c", "s", "--format", "csv", timeout=60)
-        return rc == 0 and out.strip().upper() == "RUNNING"
+    if _is_lxc(cid):
+        return await _lxc_state(nid, cid)
     if _docker_on(nid):
         rc, out = await dsh(nid, "docker", "inspect", "-f", "{{.State.Running}}", cid)
         return rc == 0 and out.strip() == "true"
@@ -1872,8 +2047,9 @@ async def vm_running(cid):
 
 async def vm_stats(cid):
     nid = _nid_of(cid)
-    if _cid_lxc(cid):
-        _, out = await dsh(nid, "lxc", "exec", _lname(cid), "--", "bash", "-c", LXC_STATS_CMD, timeout=60)
+    if _is_lxc(cid):
+        _, out = await lxx(nid, cid, r"free -m | awk 'NR==2{printf \"RAM: %s/%s MB\", $3, $2}'; "
+                                      r"echo -n ' | Load: '; cut -d' ' -f1-3 /proc/loadavg", timeout=40)
         return out or "n/a"
     if _docker_on(nid):
         _, out = await dsh(nid, "docker", "stats", "--no-stream", "--format",
@@ -1886,23 +2062,20 @@ async def vm_stats(cid):
 async def vm_running_count(ids):
     """Count only the bot's own VPS (used to count all host docker containers)."""
     groups = {}
+    lxc_groups = {}
     for c in ids:
-        groups.setdefault(_nid_of(c), []).append(c)
+        (lxc_groups if _is_lxc(c) else groups).setdefault(_nid_of(c), []).append(c)
     total = 0
+    for nid, cids in lxc_groups.items():
+        rc, out = await lx(nid, "list", "-c", "ns", "--format", "csv", timeout=60)
+        run = set()
+        if rc == 0:
+            for line in out.splitlines():
+                parts = line.split(",")
+                if len(parts) >= 2 and parts[1].strip().upper() == "RUNNING":
+                    run.add(parts[0].strip())
+        total += sum(1 for c in cids if c in run)
     for nid, cids in groups.items():
-        lx = [c for c in cids if _cid_lxc(c)]
-        if lx:
-            cids = [c for c in cids if c not in lx]
-            rc, out = await dsh(nid, "lxc", "list", "-c", "ns", "--format", "csv", timeout=60)
-            running = set()
-            if rc == 0:
-                for line in out.splitlines():
-                    name, _, st = line.partition(",")
-                    if st.strip().upper() == "RUNNING":
-                        running.add(name.strip())
-            total += sum(1 for c in lx if _lname(c) in running)
-        if not cids:
-            continue
         if _docker_on(nid):
             rc, out = await dsh(nid, "docker", "ps", "--format", "{{.Names}}")
             names = set(out.split()) if rc == 0 else set()
@@ -1919,32 +2092,15 @@ _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 async def get_sshx_link(cid):
     """Start the VPS, (re)start sshx, return the new link."""
+    if _is_lxc(cid):
+        return await _lxc_sshx(cid)
     nid = _nid_of(cid)
-    if _cid_lxc(cid):
-        ln = _lname(cid)
-        await dsh(nid, "bash", "-c", _LXC_HEAL, timeout=120)   # root disk / NIC / NAT / Docker firewall
-        await dsh(nid, "lxc", "start", ln, timeout=120)
-        await _lxc_wait(nid, ln)
-        for _i in range(8):   # DHCP can take a few seconds after boot
-            _rc, _ip = await dsh(nid, "lxc", "list", ln, "-c", "4", "--format", "csv", timeout=30)
-            if _rc != 0 or "." in _ip:
-                break
-            await asyncio.sleep(2)
-        if _rc == 0 and "." not in _ip:   # container has no IPv4 (was created while the profile had no NIC)
-            await dsh(nid, "lxc", "restart", ln, "--force", timeout=180)
-            await _lxc_wait(nid, ln)
-        await dsh(nid, "lxc", "exec", ln, "--", "bash", "-c",
-                  _SSH_FIX + "(systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || pgrep -x sshd >/dev/null || /usr/sbin/sshd); "
-                  + _NET_FIX + _SSHX_INSTALL + "pkill sshx || true; rm -f /tmp/sshx.log")
-        await dsh(nid, "lxc", "exec", ln, "--", "bash", "-c",
-                  "setsid nohup sshx -q > /tmp/sshx.log 2>&1 < /dev/null &")
-        reader = lambda: dsh(nid, "lxc", "exec", ln, "--", "cat", "/tmp/sshx.log")
-    elif _docker_on(nid):
+    if _docker_on(nid):
         await dsh(nid, "docker", "start", cid)
         if load()["vps"].get(cid, {}).get("ssh_port"):
             await dsh(nid, "docker", "exec", cid, "bash", "-c",
                       "mkdir -p /run/sshd; pgrep -x sshd >/dev/null || /usr/sbin/sshd")
-        await dsh(nid, "docker", "exec", cid, "bash", "-c", _SSHX_INSTALL + "pkill sshx || true; rm -f /tmp/sshx.log")
+        await dsh(nid, "docker", "exec", cid, "bash", "-c", "pkill sshx || true; rm -f /tmp/sshx.log")
         await dsh(nid, "docker", "exec", "-d", cid, "bash", "-c", "nohup sshx -q > /tmp/sshx.log 2>&1 &")
         reader = lambda: dsh(nid, "docker", "exec", cid, "cat", "/tmp/sshx.log")
     else:
@@ -1957,33 +2113,13 @@ async def get_sshx_link(cid):
                     return 0, f.read()
             except Exception:
                 return 1, ""
-    _SSHX_WHY.pop(cid, None)
     for _ in range(20):
         await asyncio.sleep(1.5)
         _, log = await reader()
         m = re.search(r"https://sshx\.io/s/\S+", _ANSI.sub("", log))
         if m:
             return m.group(0)
-    # No link: collect a short diagnosis so the user/admin sees WHY (shown in the Discord error).
-    if _cid_lxc(cid):
-        try:
-            _rc, dg = await dsh(nid, "lxc", "exec", _lname(cid), "--", "bash", "-c",
-                                "echo \"sshx: $(command -v sshx || echo MISSING)\"; "
-                                "(getent hosts sshx.io >/dev/null 2>&1 && echo 'dns: ok' || echo 'dns: FAIL'); "
-                                "(timeout 6 bash -c '</dev/tcp/sshx.io/443' 2>/dev/null && echo 'tcp443: ok' || echo 'tcp443: FAIL'); "
-                                "echo '--- sshx.log'; tail -n 6 /tmp/sshx.log 2>&1", timeout=40)
-            _SSHX_WHY[cid] = _ANSI.sub("", dg)[-600:]
-        except Exception:
-            pass
     return None
-
-
-_SSHX_WHY = {}
-
-
-def _sshx_why(cid):
-    d = _SSHX_WHY.get(cid)
-    return f"\n```\n{d}\n```" if d else ""
 
 
 async def is_running(cid):
@@ -2264,18 +2400,17 @@ async def on_ready():
     for g in bot.guilds:
         await cache_guild(g)
     print(f"Logged in as {bot.user}")
-    if not BOT_ICON:
-        try:
-            globals()["BOT_ICON"] = str(bot.user.display_avatar.url)
-        except Exception as ex:
-            print(f"bot icon lookup failed: {ex}")
     global _PRESENCE_LAST
     _PRESENCE_LAST = None
+    try:
+        BOT_AVATAR["url"] = BOT_IMAGE_URL or str(bot.user.display_avatar.url)
+    except Exception:
+        pass
+    _bg(_lxc_redetect_all())
     await _refresh_presence(force=True)
     _start_presence_loop()
     _start_pending_watcher()
     _start_expiry_loop()
-    _start_webpanel()
     # Resume uptime counters for VPSes that are actually running.
     try:
         db = load()
@@ -2371,15 +2506,10 @@ async def on_member_remove(member):
 async def deploy_flow(interaction, user, plan, *, free, send_link, vouched):
     """Deploy + progress panel. interaction must be deferred first."""
     plan = norm_plan(plan)
-    if _node_lxc(plan.get("node_id")):   # every VPS on an LXD-enabled node is an LXC container (Docker ready)
-        plan["backend"] = "lxc"
-        plan["ssh"] = True
     v = {"owner": str(user.id), "plan": plan["name"], "node": plan["node"], "node_id": plan.get("node_id"),
          "ram": plan["ram"], "cpus": plan["cpus"], "disk": plan["disk"],
          "vouched": vouched, "created": int(time.time()), "started_at": int(time.time()),
          "ports": []}
-    if plan.get("backend"):
-        v["backend"] = plan["backend"]
     if not free:   # admin-deployed VPS never expire; claimed/bought ones need /renew
         v["expires_at"] = int(time.time()) + RENEW_DAYS * 86400
         v["tier_invites"] = int(plan.get("invites", 0))   # what the owner "paid" (used by /upgrade)
@@ -2393,6 +2523,9 @@ async def deploy_flow(interaction, user, plan, *, free, send_link, vouched):
         v["note"] = VM_NOTES.pop(cid)
     if cid in VM_SSH:
         v.update(VM_SSH.pop(cid))
+    eng = VM_ENGINE.pop(cid, None)
+    if eng:
+        v["engine"] = eng
 
     db = load()
     if DEDUCT_INVITES and not free:
@@ -2430,7 +2563,7 @@ async def flow_start(interaction, cid, v):
     await vm_start(cid)
     link = await p.run(get_sshx_link(cid), 50, "🔌 Starting sshx session...", cap=95, step=8)
     if not link:
-        return await p.fail("sshx link not found. Try `/regen_sshx` after a while." + _sshx_why(cid))
+        return await p.fail("sshx link not found. Try `/regen_sshx` after a while.")
     ok = await dm_link(interaction.user, link, cid, node=v["node"])
     await p.show(100, "✅ VPS Boot Sequence Completed Successfully!", color=GREEN, done=True,
                  note=LOCK_OK if ok else LOCK_FAIL)
@@ -2452,7 +2585,7 @@ async def flow_restart(interaction, cid, v):
     await vm_restart(cid)
     link = await p.run(get_sshx_link(cid), 50, "🔌 Booting & starting sshx session...", cap=95, step=8)
     if not link:
-        return await p.fail("Restarted but sshx link not found. Try `/regen_sshx`." + _sshx_why(cid))
+        return await p.fail("Restarted but sshx link not found. Try `/regen_sshx`.")
     ok = await dm_link(interaction.user, link, cid, "♻️ VPS restarted", node=v["node"])
     await p.show(100, "✅ VPS Restart Sequence Completed Successfully!", color=GREEN, done=True,
                  note=LOCK_OK if ok else LOCK_FAIL)
@@ -2464,7 +2597,7 @@ async def flow_regen(interaction, cid, v):
     await p.show(20, "🧹 Closing old sshx session...")
     link = await p.run(get_sshx_link(cid), 40, "🔑 Generating new sshx link...", cap=95, step=8)
     if not link:
-        return await p.fail("sshx link not found." + _sshx_why(cid))
+        return await p.fail("sshx link not found.")
     ok = await dm_link(interaction.user, link, cid, "🔄 New sshx link", node=v["node"])
     await p.show(100, "✅ New sshx Session Generated Successfully!", color=GREEN, done=True,
                  note=("🔒 New link sent to your DM. Old link closed." if ok else LOCK_FAIL))
@@ -2512,11 +2645,16 @@ class OsView(discord.ui.View):
 
 async def flow_rebuild(interaction, cid, v, os_key):
     name = OS_CHOICES[os_key][0]
-    docker = _docker_on(v.get("node_id")) or v.get("backend") == "lxc"
+    docker = _docker_on(v.get("node_id"))
     p = Panel(interaction, f"🔄 Rebuilding VPS ({name})", cid, v)
-    if docker:
+    if v.get("engine") == "lxc":
+        await p.show(5, f"⏳ Preparing **{name}** LXC image (first time takes a few minutes)...")
+        err = await p.run(_lxc_ensure_base_image(os_key, v.get("node_id")), 10, f"📥 Building {name} image...", cap=60, step=4)
+        if err:
+            return await p.fail(f"Image build fail:\n```{err}```")
+    elif docker:
         await p.show(5, f"⏳ Preparing **{name}** image (first time takes a few minutes)...")
-        err = await p.run(_ensure_image(os_key, v.get("node_id"), v.get("backend")), 10, f"📥 Building {name} image...", cap=60, step=4)
+        err = await p.run(_docker_ensure_base_image(os_key, v.get("node_id")), 10, f"📥 Building {name} image...", cap=60, step=4)
         if err:
             return await p.fail(f"Image build fail:\n```{err}```")
     else:
@@ -2527,7 +2665,8 @@ async def flow_rebuild(interaction, cid, v, os_key):
     await vm_rm(cid)
     plan = {"name": v.get("plan", "Rebuild"), "node": v["node"], "ram": v["ram"], "cpus": v["cpus"],
             "disk": v["disk"], "os": os_key, "cid": cid,
-            "node_id": v.get("node_id"), "backend": v.get("backend")}
+            "node_id": v.get("node_id"),
+            "engine": v.get("engine") or ("docker" if _docker_on(v.get("node_id")) else "local")}
     if v.get("ssh_port"):
         plan["ssh_existing"] = {"ssh_port": v["ssh_port"], "ssh_pass": v["ssh_pass"]}
     new_cid, err = await p.run(vm_create(plan), 70, "📦 Creating new container...", cap=90, step=5)
@@ -2535,9 +2674,12 @@ async def flow_rebuild(interaction, cid, v, os_key):
         return await p.fail(f"Rebuild failed (VPS record kept, run `/rebuild` again):\n```{err}```")
     VM_SSH.pop(cid, None)
     vnote = VM_NOTES.pop(cid, None)
+    new_eng = VM_ENGINE.pop(cid, None)
     db = load()
     if cid in db["vps"]:
         db["vps"][cid]["os"] = os_key
+        if new_eng:
+            db["vps"][cid]["engine"] = new_eng
         if vnote:
             db["vps"][cid]["note"] = vnote
         if saved_ports:
@@ -2764,6 +2906,7 @@ async def status(interaction: discord.Interaction, container_id: str):
     e.add_field(name="📦 Container ID", value=f"`{container_id}`")
     e.add_field(name="🌐 Cluster Node", value=f"`{v['node']}`")
     e.add_field(name="🧩 Plan", value=v["plan"])
+    e.add_field(name="🧱 Engine", value=_engine_name(v))
     e.add_field(name="⏳ Expiry", value=expiry_text(v))
     e.add_field(name="⚡ State", value="🟢 Running" if running else "🔴 Stopped")
     if running:
@@ -2819,9 +2962,9 @@ async def port_add(interaction: discord.Interaction, container_id: str, port: in
             f"❌ Port `{port}/{proto}` is already forwarded for this VPS.", ephemeral=True)
 
     nid = rec.get("node_id")
-    if not (_docker_on(nid) or rec.get("backend") == "lxc"):
+    if not (_docker_on(nid) or rec.get("engine") == "lxc"):
         return await interaction.followup.send(
-            "❌ Port forwarding needs Docker mode (this VPS runs in local sshx mode).", ephemeral=True)
+            "❌ Port forwarding needs a Docker/LXC VPS (this VPS runs in local sshx mode).", ephemeral=True)
 
     if host_port:
         if not 1 <= int(host_port) <= 65535:
@@ -3151,6 +3294,12 @@ async def _setup_ssh_node(p, node):
             rc, _ = await _run_on(conn, None, ["sudo", "-n", "true"], 15, None)
             if rc != 0:
                 raise NodeSetupError("User is not root and has no passwordless sudo. Add with the `root` user.")
+        if VPS_ENGINE != "docker":
+            await p.show(30, "🧱 Checking LXC...")
+            lb = await _node_detect_lxc(node, conn)
+            if lb:
+                node["lxc"], node["lxc_bin"] = True, lb
+                return conn, info, f"LXC ({lb})"
         await p.show(35, "🐳 Checking Docker...")
         ver_cmd = ["docker", "version", "--format", "{{.Server.Version}}"]
         rc, out = await _run_on(conn, node, ver_cmd, 30, None)
@@ -3163,16 +3312,7 @@ async def _setup_ssh_node(p, node):
             if rc != 0:
                 raise NodeSetupError("Docker installed but daemon is not running (VPS lacks Docker support? "
                                      f"does not work on OpenVZ/LXC).\n```{out[-300:]}```")
-        dockerv = out.strip().splitlines()[-1][:20]
-        info["lxc"] = False
-        if LXC_ENABLE:
-            try:
-                rc2, _o2 = await p.run(_run_on(conn, node, ["bash", "-c", _LXD_INSTALL], 900, None), 88,
-                                       "📦 Setting up LXC (LXD) so every VPS can run Docker...", cap=96, step=2)
-                info["lxc"] = rc2 == 0
-            except Exception as ex:
-                print(f"LXD setup skipped (node keeps Docker backend): {ex}")
-        return conn, info, dockerv
+        return conn, info, out.strip().splitlines()[-1][:20]
     except BaseException:
         conn.close()
         raise
@@ -3202,7 +3342,10 @@ async def _node_alive(n):
 
 async def _prewarm(nid):
     try:
-        await _ensure_image(None, nid, "lxc" if _node_lxc(nid) else None)
+        if _node_lxc(nid):
+            await _lxc_ensure_base_image(None, nid)
+        else:
+            await _docker_ensure_base_image(None, nid)
     except Exception as ex:
         print("base image prewarm fail:", ex)
 
@@ -3417,12 +3560,9 @@ async def add_node(interaction: discord.Interaction, ip: str, sshx: str = None,
         if is_local:
             node = {"type": "local", "host": "local", "port": 0, "user": "bot"}
             info = _local_info()
-            if LXC_ENABLE and not USE_LXC and _be not in ("docker", "local"):
-                try:
-                    await _enable_lxc(None)   # needs root; if it fails the node keeps working with Docker
-                except Exception as ex:
-                    print(f"local LXD setup skipped: {ex}")
-            if USE_DOCKER:
+            if LXC_LOCAL_BIN:
+                dockerv = f"LXC ({LXC_LOCAL_BIN})"
+            elif USE_DOCKER:
                 rc, out = await sh("docker", "version", "--format", "{{.Server.Version}}")
                 if rc != 0:
                     raise NodeSetupError(f"Docker daemon is not running:\n```{out[-300:]}```")
@@ -3542,8 +3682,9 @@ async def nodes_cmd(interaction: discord.Interaction):
             where += f"\n🔗 {n['sshx_link']}"
         if pt["present"]:
             where += f"\n🛡️ Pterodactyl node (wings {'running' if pt['wings_service'] else 'installed'}, {pt['containers']} servers) - protected"
+        eng = "LXC" if _node_lxc(n["id"]) else "Docker"
         e.add_field(name=f"{idx}. {p['node']} {'🟢' if ok else '🔴'}",
-                    value=f"`{where}`\n{'📦 LXC' if _node_lxc(n['id']) else '🐳 Docker'} • VPS: **{count}** • {len(p['tiers'])} plans (2-{p['max_invites']} invites)",
+                    value=f"`{where}`\nVPS: **{count}** • {len(p['tiers'])} plans (2-{p['max_invites']} invites) • 🧱 {eng}",
                     inline=False)
     e.set_footer(text=f"{BOT_NAME} • VPS Manager")
     await interaction.followup.send(embed=e, ephemeral=True)
@@ -3946,18 +4087,8 @@ _UPGRADING = set()
 async def _apply_upgrade(cid, v, tier):
     """Live-resize RAM/CPU of the container. Returns an error string or None."""
     nid = v.get("node_id")
-    if v.get("backend") == "lxc":
-        ln = _lname(cid)
-        cpu = max(1, math.ceil(float(_cpu_cap(tier["cpus"], nid))))
-        rc, out = await dsh(nid, "lxc", "config", "set", ln, f"limits.memory={_nice_size(tier['ram'])}")
-        if rc != 0:
-            return f"lxc update failed: {out[-300:]}"
-        rc, out = await dsh(nid, "lxc", "config", "set", ln, f"limits.cpu={cpu}")
-        if rc != 0:
-            return f"lxc update failed: {out[-300:]}"
-        await dsh(nid, "lxc", "config", "device", "override", ln, "root")   # fine if it already is local
-        await dsh(nid, "lxc", "config", "device", "set", ln, "root", f"size={_nice_size(tier['disk'])}")
-        return None
+    if v.get("engine") == "lxc":
+        return await _lxc_resize(cid, v, tier)
     if not _docker_on(nid):
         return None                      # local mode: RAM/CPU/disk are only labels
     if await _ptero_container(nid, cid):
@@ -4030,9 +4161,7 @@ class UpgradeSelect(discord.ui.Select):
             save(db)
             p.v = v
             note = f"📨 Invites used: **{0 if free else cost}** • left: **{db['invites'].get(uid, 0)}**"
-            if v.get("backend") == "lxc":
-                note += "\n💽 RAM/CPU are live now (LXC). Disk size is applied too when the host storage pool supports quotas."
-            elif _docker_on(v.get("node_id")) and "label" not in str(v.get("note", "")).lower():
+            if v.get("engine") != "lxc" and _docker_on(v.get("node_id")) and "label" not in str(v.get("note", "")).lower():
                 note += "\n💽 RAM/CPU are live now. The real disk quota changes at the next `/rebuild` (df already shows the new size)."
             await p.show(100, "✅ VPS Upgraded Successfully!", color=GREEN, done=True, note=note)
         finally:
@@ -4120,7 +4249,7 @@ async def botinfo(interaction: discord.Interaction):
     e.add_field(name="⏱️ Bot uptime", value=fmt_uptime(time.time() - _BOT_STARTED))
     e.add_field(name="📦 VPS", value=f"{total} created • {running} running")
     e.add_field(name="🌐 Nodes", value=str(len(db["nodes"])))
-    e.add_field(name="🧱 Backend", value="Docker" if USE_DOCKER else "Local")
+    e.add_field(name="🧱 Backend", value=f"LXC ({LXC_LOCAL_BIN})" if LXC_LOCAL_BIN else ("Docker" if USE_DOCKER else "Local"))
     e.add_field(name="⏳ Rules", value=f"{RENEW_DAYS}d per claim/renew • renew = {RENEW_COST} invites", inline=False)
     e.set_footer(text=f"{BOT_NAME} • VPS Manager")
     await interaction.response.send_message(embed=e, ephemeral=True)
@@ -4335,320 +4464,413 @@ async def _trial_sweep():
                 description=f"Your Trial Staff ends <t:{until}:R>."))
 
 
-@tree.command(name="help", description="Show all available commands")
-async def help_cmd(interaction: discord.Interaction):
-    admin = is_admin(interaction)
-    owner = is_owner(interaction)
+# =====================================================
+#     NEW FEATURES: /manage, tools, installers, docker,
+#     info, fun, sys  (grouped: Discord allows only 100
+#     top-level slash commands, groups hold 25 each)
+# =====================================================
+import ast
+import base64
+import hashlib
+import operator
+import random
+import uuid
+from datetime import datetime, timedelta, timezone
 
-    e = discord.Embed(
-        title=f"📖 {BOT_NAME} — Help",
-        description="VPS manager bot. Buy a VPS with invites, then manage it with the commands below.\n"
-                    "Start with `/buy` to open the purchase panel.",
-        color=BLUE)
+ERRORS = []          # last errors (shown by /sys errors)
 
-    e.add_field(
-        name="🚀 Getting Started",
-        value=(
-            "`/buy` — Open the VPS purchase panel\n"
-            "`/manage` — Control panel: buttons for start/stop/renew/upgrade/ports/docker\n"
-            "`/claim` — Claim a VPS from a node using invites\n"
-            "`/plans` — View available nodes and their specs\n"
-            "`/invites` `/i` — View your (or someone's) invites\n"
-            "`/vouch` — Vouch for your VPS (required before start)\n"
-        ),
-        inline=False)
 
-    e.add_field(
-        name="🖥️ VPS Management",
-        value=(
-            "`/list` — List your VPS instances\n"
-            "`/status` — View VPS status and live usage\n"
-            "`/docker_install` — Install / repair Docker inside your LXC VPS\n"
-            "`/start` — Start your VPS\n"
-            "`/stop` — Stop your VPS\n"
-            "`/restart` — Restart and get a new sshx link\n"
-            "`/regen_sshx` — Generate a new sshx web link\n"
-            "`/ssh_info` — Get SSH IP, port and password in DM\n"
-            "`/ip` — Show the shared IPv4 and your forwarded ports\n"
-            "`/port_add` — Open a port for Minecraft / any game server\n"
-            "`/port_list` — Show your forwarded ports\n"
-            "`/port_remove` — Close a forwarded port\n"
-            "`/rebuild` — Change the VPS OS (all data will be deleted)\n"
-            "`/delete` — Permanently delete your VPS\n"
-        ),
-        inline=False)
+def _codeblock(text, limit=3800):
+    text = _ANSI.sub("", (text or "").strip()) or "(no output)"
+    if len(text) > limit:
+        text = "…" + text[-limit:]
+    return f"```\n{text}\n```"
 
-    e.add_field(
-        name="⏳ Renew & Upgrade",
-        value=(
-            f"`/renew` — Renew your VPS (+{RENEW_DAYS} days for {RENEW_COST} invites)\n"
-            "`/upgrade` — Upgrade to a bigger plan, pay only the invite difference\n"
-            "`/leaderboard` — Top inviters\n"
-            "`/botinfo` — Bot ping, uptime and counts\n"
-            f"ℹ️ Claiming a VPS resets your invites to 0. A VPS lasts {RENEW_DAYS} days; "
-            f"after it expires it is stopped and deleted {EXPIRE_GRACE_DAYS} days later unless renewed.\n"
-        ),
-        inline=False)
 
-    if is_trial_staff(interaction) and not admin:
-        e.add_field(name="🧪 Trial Staff", value=TRIAL_CAN + f"\n🚫 Not allowed: {TRIAL_CANNOT}", inline=False)
+async def _need_vps(interaction, cid, running=True, ephemeral=True):
+    """Owner/expiry/running checks, then defer. Returns the VPS record or None (user already told)."""
+    v = await check_owner(interaction, cid)
+    if v is None:
+        return None
+    if not await check_active(interaction, v, cid):
+        return None
+    await interaction.response.defer(ephemeral=ephemeral)
+    if running and not await vm_running(cid):
+        await interaction.followup.send(f"💤 This VPS is stopped. Use `/start {cid}` first.", ephemeral=True)
+        return None
+    return v
 
-    if admin:
-        e.add_field(
-            name="🛠️ Admin Commands",
-            value=(
-                "`/admin_deploy` — Deploy a VPS for a user (custom RAM/CPU/Disk)\n"
-                "`/admin_start` `/admin_stop` — Start / stop any VPS\n"
-                "`/admin_regen_sshx` — New sshx link for any VPS\n"
-                "`/admin_delete` — Delete anyone's VPS\n"
-                "`/admin_list` — View all VPS\n"
-                "`/extend` — Add days to a VPS (also gives old VPS an expiry)\n"
-                "`/add_trial_staff` `/remove_trial_staff` `/list_trial_staff` — Trial staff (they get a DM)\n"
-                "`/add_invites` `/remove_invites` — Manage a user's invites\n"
-                "`/add_node` `/edit_node` `/remove_node` `/nodes` — Manage nodes\n"
-                "`/edit_tier` — Edit a node plan (RAM / CPU / disk / invites)\n"
-                "`/add_plan` — Add a new invite plan tier (use `node:ALL` for every node)\n"
-                "`/remove_plan` — Remove an invite plan tier from a node\n"
-                "`/ptero` — Check if a node is a Pterodactyl node (Wings) and confirm protection\n"
-                "`/node_connect` — Finish connecting a node added via sshx link\n"
-                "`/node_lxc` — Enable LXC (LXD) on a node: new VPS become LXC with Docker support\n"
-            ),
-            inline=False)
 
-    if owner:
-        e.add_field(
-            name="👑 Owner Commands",
-            value=(
-                "`/add_admin` `/remove_admin` `/list_admins` — Manage bot admins\n"
-                "`/promote_staff` — Make a Trial Staff a full admin (DM sent)\n"
-                "`/owner_stats` — Overall bot statistics\n"
-                "`/delete_user_vps` — Delete all VPS of a user\n"
-                "`/stop_all` — Stop every VPS\n"
-                "`/reset_invites` — Reset a user's invites to 0\n"
-            ),
-            inline=False)
+# ---------------------------------------------------------------
+#  table of ready-made tools: (group, command, title, description, timeout, script)
+# ---------------------------------------------------------------
+_TOOL_ROWS = [
+    ("tool", "cpu", "🧠 CPU", "CPU cores, model and load of your VPS", 40,
+     r"""echo "Cores: $(nproc)"; lscpu 2>/dev/null | grep -E 'Model name|Architecture|MHz' | head -4; echo; echo "Load: $(cut -d' ' -f1-3 /proc/loadavg)" """),
+    ("tool", "ram", "🧮 RAM", "RAM and swap usage of your VPS", 40,
+     r"""free -h; echo; echo "Swap:"; swapon --show 2>/dev/null || echo none"""),
+    ("tool", "disk", "💽 Disk", "Disk usage of your VPS", 40,
+     r"""df -h /; echo; du -sh /root 2>/dev/null"""),
+    ("tool", "uptime", "⏱️ Uptime", "How long your VPS has been up", 40,
+     r"""uptime -p; uptime"""),
+    ("tool", "os", "🐧 OS", "OS, kernel and virtualization of your VPS", 40,
+     r"""grep -E '^(PRETTY_NAME|VERSION)=' /etc/os-release; echo "Kernel: $(uname -r)"; echo "Hostname: $(hostname)"; echo "Virt: $(systemd-detect-virt 2>/dev/null || echo unknown)" """),
+    ("tool", "network", "🌐 Network", "IP addresses and public IP of your VPS", 60,
+     r"""ip -br a; echo; echo "Public IP: $(curl -s -m 6 https://api.ipify.org || echo unknown)" """),
+    ("tool", "listening", "👂 Listening ports", "Which ports are open inside your VPS", 40,
+     r"""ss -tulpn 2>/dev/null | head -30"""),
+    ("tool", "processes", "📋 Processes", "Top processes by memory", 40,
+     r"""ps aux --sort=-%mem | head -12 | cut -c1-150"""),
+    ("tool", "services", "🧩 Services", "Running systemd services", 40,
+     r"""systemctl list-units --type=service --state=running --no-pager 2>/dev/null | head -25"""),
+    ("tool", "failed", "🚨 Failed services", "Show failed systemd services", 40,
+     r"""systemctl --failed --no-pager 2>/dev/null | head -20"""),
+    ("tool", "logs", "📜 Logs", "Last 30 system log lines", 40,
+     r"""journalctl -n 30 --no-pager 2>&1 | tail -30"""),
+    ("tool", "speedtest", "🚀 Speedtest", "Download speed test from your VPS", 70,
+     r"""curl -s -m 40 -o /dev/null -w '%{speed_download}' 'https://speed.cloudflare.com/__down?bytes=25000000' | awk '{printf "Download: %.1f Mbit/s\n", $1*8/1000000}'"""),
+    ("tool", "ping", "🏓 Ping test", "Ping the internet from your VPS", 60,
+     r"""ping -c 4 -W 3 1.1.1.1; echo; ping -c 2 -W 3 google.com"""),
+    ("tool", "dns", "🔎 DNS", "Check DNS inside your VPS", 40,
+     r"""getent hosts google.com || echo 'DNS lookup failed'; echo; cat /etc/resolv.conf"""),
+    ("tool", "update", "⬆️ Update packages", "apt update + upgrade inside your VPS", 900,
+     r"""export DEBIAN_FRONTEND=noninteractive; apt-get update 2>&1 | tail -3; apt-get -y upgrade 2>&1 | tail -6"""),
+    ("tool", "cleanup", "🧹 Cleanup", "Free disk space (apt cache + old logs)", 300,
+     r"""export DEBIAN_FRONTEND=noninteractive; apt-get -y autoremove 2>&1 | tail -2; apt-get clean; journalctl --vacuum-size=50M 2>&1 | tail -1; echo; df -h / | tail -1"""),
+    ("install", "docker", "🐳 Install Docker", "Install / repair Docker inside your VPS", 900,
+     r"""export DEBIAN_FRONTEND=noninteractive; if command -v docker >/dev/null 2>&1; then echo "Docker already installed"; else apt-get update -qq; apt-get install -y -qq docker.io || curl -fsSL https://get.docker.com | sh; fi; systemctl enable --now docker 2>&1 | tail -1; docker --version; docker info >/dev/null 2>&1 && echo "Docker daemon: RUNNING" || echo "Docker daemon: NOT running" """),
+    ("install", "nodejs", "🟩 Install Node.js", "Install Node.js + npm", 900,
+     r"""export DEBIAN_FRONTEND=noninteractive; apt-get update -qq; apt-get install -y -qq nodejs npm; node -v; npm -v"""),
+    ("install", "python", "🐍 Install Python", "Install Python 3 + pip + venv", 900,
+     r"""export DEBIAN_FRONTEND=noninteractive; apt-get update -qq; apt-get install -y -qq python3 python3-pip python3-venv; python3 --version; pip3 --version"""),
+    ("install", "java", "☕ Install Java", "Install Java (for Minecraft servers)", 900,
+     r"""export DEBIAN_FRONTEND=noninteractive; apt-get update -qq; apt-get install -y -qq default-jre-headless || apt-get install -y -qq openjdk-17-jre-headless; java -version 2>&1 | head -2"""),
+    ("install", "nginx", "🌍 Install Nginx", "Install and start the Nginx web server", 900,
+     r"""export DEBIAN_FRONTEND=noninteractive; apt-get update -qq; apt-get install -y -qq nginx; systemctl enable --now nginx 2>&1 | tail -1; nginx -v 2>&1"""),
+    ("install", "mariadb", "🗄️ Install MariaDB", "Install and start MariaDB (MySQL)", 900,
+     r"""export DEBIAN_FRONTEND=noninteractive; apt-get update -qq; apt-get install -y -qq mariadb-server; systemctl enable --now mariadb 2>&1 | tail -1; mariadb --version"""),
+    ("install", "redis", "🧰 Install Redis", "Install and start Redis", 900,
+     r"""export DEBIAN_FRONTEND=noninteractive; apt-get update -qq; apt-get install -y -qq redis-server; systemctl enable --now redis-server 2>&1 | tail -1; redis-cli ping"""),
+    ("install", "golang", "🐹 Install Go", "Install the Go language", 900,
+     r"""export DEBIAN_FRONTEND=noninteractive; apt-get update -qq; apt-get install -y -qq golang-go; go version"""),
+    ("install", "tmux", "🖥️ Install tmux/screen", "Install tmux + screen (keep programs running)", 600,
+     r"""export DEBIAN_FRONTEND=noninteractive; apt-get update -qq; apt-get install -y -qq tmux screen; tmux -V"""),
+    ("docker", "status", "🐳 Docker status", "Is Docker running inside your VPS?", 60,
+     r"""systemctl is-active docker; docker --version; docker info 2>&1 | head -14"""),
+    ("docker", "ps", "📦 Docker containers", "List Docker containers inside your VPS", 60,
+     r"""docker ps -a --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}' 2>&1 | head -25"""),
+    ("docker", "images", "🖼️ Docker images", "List Docker images inside your VPS", 60,
+     r"""docker images 2>&1 | head -25"""),
+    ("docker", "cleanup", "🧹 Docker cleanup", "Remove unused Docker data (prune)", 300,
+     r"""docker system prune -af 2>&1 | tail -4"""),
+    ("docker", "restart", "🔄 Docker restart", "Restart the Docker service inside your VPS", 120,
+     r"""systemctl restart docker 2>&1; sleep 3; systemctl is-active docker; docker ps 2>&1 | head -5"""),
+]
+TOOLS = {f"{g}.{c}": (t, d, tm, sc) for g, c, t, d, tm, sc in _TOOL_ROWS}
 
-    e.set_footer(text=f"{BOT_NAME} • VPS Manager • /help")
-    await interaction.response.send_message(embed=e, ephemeral=True)
+
+async def run_tool(interaction, cid, key):
+    title, _desc, timeout, script = TOOLS[key]
+    v = await _need_vps(interaction, cid)
+    if v is None:
+        return
+    rc, out = await vps_exec(cid, script, timeout)
+    e = discord.Embed(title=title, description=_codeblock(out), color=GREEN if rc == 0 else RED)
+    e.set_footer(text=f"{BOT_NAME} • {cid}")
+    await interaction.followup.send(embed=e, ephemeral=True)
+
+
+tool_g = app_commands.Group(name="tool", description="System tools for your VPS (CPU, RAM, disk, network, logs...)")
+install_g = app_commands.Group(name="install", description="One-click installers inside your VPS")
+docker_g = app_commands.Group(name="docker", description="Docker tools inside your VPS")
+_TOOL_GROUPS = {"tool": tool_g, "install": install_g, "docker": docker_g}
+
+
+def _mk_tool(group, key, cmd, desc):
+    @group.command(name=cmd, description=desc[:100])
+    @app_commands.describe(container_id="Your VPS container ID")
+    @app_commands.autocomplete(container_id=cid_autocomplete)
+    async def _tool_cmd(interaction: discord.Interaction, container_id: str):
+        await run_tool(interaction, container_id, key)
+    return _tool_cmd
+
+
+for _g, _c, _t, _d, _tm, _sc in _TOOL_ROWS:
+    _mk_tool(_TOOL_GROUPS[_g], f"{_g}.{_c}", _c, _d)
+for _grp in _TOOL_GROUPS.values():
+    tree.add_command(_grp)
 
 
 # =====================================================
-#        DOCKER-INSIDE-VPS, LXC NODE, /manage PANEL
+#                    /vps  (extra VPS tools)
 # =====================================================
-@tree.command(name="docker_install", description="Install / repair Docker inside your VPS (LXC VPS)")
-@app_commands.describe(container_id="Container ID")
+vps_g = app_commands.Group(name="vps", description="More tools for your VPS: info, run command, files, snapshots")
+
+
+@vps_g.command(name="info", description="Full details of your VPS")
+@app_commands.describe(container_id="Your VPS container ID")
 @app_commands.autocomplete(container_id=cid_autocomplete)
-async def docker_install(interaction: discord.Interaction, container_id: str):
+async def vps_info_cmd(interaction: discord.Interaction, container_id: str):
     v = await check_owner(interaction, container_id)
     if v is None:
         return
-    if not await check_active(interaction, v, container_id):
+    await interaction.response.defer(ephemeral=True)
+    running = await vm_running(container_id)
+    e = discord.Embed(title=f"🖥️ {v.get('nick') or container_id}", color=GREEN if running else RED)
+    e.add_field(name="⚡ State", value="🟢 Running" if running else "🔴 Stopped")
+    e.add_field(name="📦 Container ID", value=f"`{container_id}`")
+    e.add_field(name="🧱 Engine", value=_engine_name(v))
+    e.add_field(name="🧩 Plan", value=v.get("plan", "-"))
+    e.add_field(name="🌐 Node", value=f"`{v.get('node', '-')}`")
+    e.add_field(name="🐧 OS", value=OS_CHOICES.get(v.get("os") or DEFAULT_OS, ("?",))[0])
+    if res_str(v):
+        e.add_field(name="💾 Resources", value=res_str(v), inline=False)
+    if running:
+        e.add_field(name="⏱️ Uptime", value=fmt_uptime(await vm_uptime(container_id)))
+    e.add_field(name="⏳ Expiry", value=expiry_text(v))
+    e.add_field(name="📅 Created", value=f"<t:{int(v.get('created', 0))}:R>")
+    e.add_field(name="🔌 Forwarded ports", value=str(len(ports_of(v))))
+    e.add_field(name="🔑 SSH", value="enabled" if v.get("ssh_port") else "sshx only")
+    if v.get("note"):
+        e.add_field(name="ℹ️ Note", value=str(v["note"])[:500], inline=False)
+    await interaction.followup.send(embed=e, ephemeral=True)
+
+
+@vps_g.command(name="exec", description="Run one shell command inside your VPS")
+@app_commands.describe(container_id="Your VPS container ID", command="Command to run (max 60 seconds)")
+@app_commands.autocomplete(container_id=cid_autocomplete)
+async def vps_exec_cmd(interaction: discord.Interaction, container_id: str, command: app_commands.Range[str, 1, 400]):
+    v = await _need_vps(interaction, container_id)
+    if v is None:
         return
-    nid = v.get("node_id")
-    if v.get("backend") != "lxc" and not (_docker_on(nid) and DOCKER_IN_VPS):
-        return await interaction.response.send_message(
-            "❌ This is an older Docker-type VPS, Docker cannot run inside it. Ask an admin to run `/node_lxc` "
-            "and deploy a new VPS - new VPS are LXC and support Docker.", ephemeral=True)
-    await interaction.response.defer(ephemeral=True)
-    p = Panel(interaction, "🐳 Docker inside VPS", container_id, v, ephemeral=True)
-    await p.show(10, "⚙️ Checking VPS...")
-    if not await vm_running(container_id):
-        await vm_start(container_id)
-    if v.get("backend") == "lxc":
-        ln = _lname(container_id)
-        await _lxc_wait(nid, ln)
-        _, cur = await dsh(nid, "lxc", "config", "get", ln, "security.nesting")
-        if cur.strip() != "true":   # older container: switch nesting on, then restart
-            await dsh(nid, "lxc", "config", "set", ln, "security.nesting=true")
-            await dsh(nid, "lxc", "restart", ln, "--force", timeout=180)
-            await _lxc_wait(nid, ln)
-    script = "\n".join([
-        "export DEBIAN_FRONTEND=noninteractive",
-        "command -v docker >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq docker.io)",
-        "systemctl enable --now docker >/dev/null 2>&1 || (nohup dockerd >/var/log/dockerd.log 2>&1 &)",
-        "for i in 1 2 3 4 5 6 7 8 9 10; do docker info >/dev/null 2>&1 && break; sleep 2; done",
-        "docker version --format 'Docker {{.Server.Version}} is running'",
-    ])
-    rc, out = await p.run(_vps_exec(container_id, script, 900), 30, "📦 Installing / starting Docker...", cap=90, step=8)
-    if rc != 0:
-        return await p.fail(f"Docker setup failed:\n```{out[-900:]}```")
-    await p.show(100, f"✅ {out.strip().splitlines()[-1][:80]}", color=GREEN, done=True,
-                 note="Open your VPS and use `docker run ...` / `docker compose`.")
+    rc, out = await vps_exec(container_id, command, 60)
+    e = discord.Embed(title=f"⌨️ `{command[:200]}`", description=_codeblock(out), color=GREEN if rc == 0 else RED)
+    e.set_footer(text=f"{BOT_NAME} • exit code {rc}")
+    await interaction.followup.send(embed=e, ephemeral=True)
 
 
-@tree.command(name="node_lxc", description="[Admin] Enable LXC (LXD) on a node - new VPS become LXC with Docker support")
-@app_commands.describe(node="Node (NODE1, NODE2...) - blank = first node")
-@app_commands.autocomplete(node=node_autocomplete)
-@admin_only()
-async def node_lxc(interaction: discord.Interaction, node: str = None):
-    await interaction.response.defer(ephemeral=True)
+@vps_g.command(name="files", description="List files in a folder of your VPS")
+@app_commands.describe(container_id="Your VPS container ID", path="Folder path (default /root)")
+@app_commands.autocomplete(container_id=cid_autocomplete)
+async def vps_files_cmd(interaction: discord.Interaction, container_id: str, path: app_commands.Range[str, 1, 200] = "/root"):
+    v = await _need_vps(interaction, container_id)
+    if v is None:
+        return
+    rc, out = await vps_exec(container_id, f"ls -lah -- {shlex.quote(path)} | head -40", 40)
+    e = discord.Embed(title=f"📁 {path}", description=_codeblock(out), color=GREEN if rc == 0 else RED)
+    await interaction.followup.send(embed=e, ephemeral=True)
+
+
+@vps_g.command(name="nick", description="Give your VPS a nickname")
+@app_commands.describe(container_id="Your VPS container ID", name="Nickname (max 20 characters)")
+@app_commands.autocomplete(container_id=cid_autocomplete)
+async def vps_nick_cmd(interaction: discord.Interaction, container_id: str, name: app_commands.Range[str, 1, 20]):
+    v = await check_owner(interaction, container_id)
+    if v is None:
+        return
+    if not re.fullmatch(r"[\w .-]{1,20}", name):
+        return await interaction.response.send_message("❌ Use letters, numbers, space, `.`, `-`, `_` only.", ephemeral=True)
     db = load()
-    ns = sorted_nodes(db)
-    n = find_node(db, node) if node else (ns[0] if ns else None)
-    if n is None:
-        return await interaction.followup.send("❌ Node not found. Use `/nodes`.", ephemeral=True)
-    p = Panel(interaction, f"📦 Enabling LXC on {node_label(n)}", ephemeral=True)
-    await p.show(10, "⏳ Installing + initialising LXD (can take a few minutes)...")
-    ok, out = await p.run(_enable_lxc(n), 15, "📦 Installing LXD...", cap=90, step=3)
-    if not ok:
-        return await p.fail(f"LXD setup failed (the node keeps using Docker):\n```{out}```")
-    await p.show(100, "✅ LXC enabled!", color=GREEN,
-                 note="New VPS on this node are LXC containers with Docker inside. The base image builds in the "
-                      "background (first deploy may take a few minutes). Existing Docker VPS keep working.")
+    db["vps"][container_id]["nick"] = name
+    save(db)
+    await interaction.response.send_message(f"✅ `{container_id}` is now called **{name}**.", ephemeral=True)
 
 
-# ---------- Proxmox-style VM panel helpers ----------
-def _pbar(pct, width=20):
-    pct = max(0.0, min(100.0, float(pct)))
-    filled = int(round(width * pct / 100))
-    return f"[{'█' * filled}{'░' * (width - filled)}]"
+@vps_g.command(name="password", description="Set a new root password (sent to your DM)")
+@app_commands.describe(container_id="Your VPS container ID")
+@app_commands.autocomplete(container_id=cid_autocomplete)
+async def vps_password_cmd(interaction: discord.Interaction, container_id: str):
+    v = await _need_vps(interaction, container_id)
+    if v is None:
+        return
+    pw = secrets.token_urlsafe(12)
+    rc, out = await vps_exec(container_id, f"echo root:{pw} | chpasswd", 40)
+    if rc != 0:
+        return await interaction.followup.send(f"❌ Could not set the password:\n{_codeblock(out, 500)}", ephemeral=True)
+    if v.get("ssh_port"):
+        db = load()
+        if container_id in db["vps"]:
+            db["vps"][container_id]["ssh_pass"] = pw
+            save(db)
+    e = discord.Embed(title="🔑 New root password", color=GREEN,
+                      description=f"VPS `{container_id}`\nPassword: ||{pw}||\n"
+                                  + ("Use `/ssh_info` for the SSH address." if v.get("ssh_port") else
+                                     "SSH access is not enabled on this VPS; the password works for `su`/console."))
+    ok = await _dm_user(interaction.user.id, e)
+    await interaction.followup.send("✅ Password changed - sent to your DM." if ok else
+                                    "✅ Password changed, but your DMs are closed. Enable DMs and run this again.", ephemeral=True)
 
 
-def _to_mib(num, unit):
-    unit = unit.lower()
-    mult = {"b": 1 / 1048576, "kb": 1 / 1024, "kib": 1 / 1024, "mb": 1, "mib": 1, "gb": 1024, "gib": 1024,
-            "tb": 1048576, "tib": 1048576}.get(unit, 1)
-    return float(num) * mult
+_SNAP_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,29}$")
 
 
-def _fmt_mib(mib):
-    return f"{mib / 1024:.2f} GiB" if mib >= 1024 else f"{mib:.0f} MiB"
+async def _snap_guard(interaction, cid):
+    v = await check_owner(interaction, cid)
+    if v is None:
+        return None
+    if v.get("engine") != "lxc":
+        await interaction.response.send_message("📸 Snapshots only work on LXC VPS.", ephemeral=True)
+        return None
+    if not await check_active(interaction, v, cid):
+        return None
+    await interaction.response.defer(ephemeral=True)
+    return v
 
 
-def _parse_usage(stats, v):
-    """Parse vm_stats text -> (cpu_pct or None, mem_used_mib or None, mem_total_mib or None)."""
-    cpu = used = total = None
-    s = str(stats or "")
-    m = re.search(r"CPU:\s*([\d.]+)%", s)
-    if m:
-        cpu = float(m.group(1))
-    m = re.search(r"Load:\s*([\d.]+)", s)
-    if m:
-        try:
-            ncpu = float(str(v.get("cpus") or 1).replace("m", "")) or 1
-        except ValueError:
-            ncpu = 1
-        cpu = min(100.0, float(m.group(1)) / ncpu * 100)
-    m = re.search(r"RAM:\s*([\d.]+)\s*/\s*([\d.]+)\s*([A-Za-z]+)", s)       # LXC: 123/456 MB
-    if m:
-        used, total = float(m.group(1)), float(m.group(2))
-    else:
-        m = re.search(r"RAM:\s*([\d.]+)\s*([A-Za-z]+)\s*/\s*([\d.]+)\s*([A-Za-z]+)", s)   # docker: 12MiB / 2GiB
-        if m:
-            used, total = _to_mib(m.group(1), m.group(2)), _to_mib(m.group(3), m.group(4))
-    return cpu, used, total
-
-
-def _size_mib(value):
+async def _snap_list(nid, cid):
+    rc, out = await lx(nid, "query", f"/1.0/instances/{cid}/snapshots", timeout=60)
+    if rc != 0:
+        return None
     try:
-        n, u = re.match(r"([\d.]+)\s*([a-zA-Z]*)", str(value)).groups()
-        return _to_mib(n, {"": "mb", "m": "mb", "g": "gb", "t": "tb"}.get(u.lower()[:1], "mb") if len(u) <= 1 else u)
+        return [x.rsplit("/", 1)[-1] for x in json.loads(out)]
     except Exception:
         return None
 
 
-PVE_TABS = [
-    ("summary", "Summary", "📋"),
-    ("console", "Console", "🖥️"),
-    ("hardware", "Hardware", "🧩"),
-    ("network", "Network", "🌐"),
-    ("options", "Options", "⚙️"),
-]
+@vps_g.command(name="snapshot_create", description="Save a snapshot (backup point) of your VPS")
+@app_commands.describe(container_id="Your VPS container ID", name="Snapshot name")
+@app_commands.autocomplete(container_id=cid_autocomplete)
+async def snap_create(interaction: discord.Interaction, container_id: str, name: str):
+    v = await _snap_guard(interaction, container_id)
+    if v is None:
+        return
+    if not _SNAP_RE.match(name):
+        return await interaction.followup.send("❌ Name: letters, numbers, `.`, `-`, `_` (max 30).", ephemeral=True)
+    nid = v.get("node_id")
+    cur = await _snap_list(nid, container_id)
+    if cur is None:
+        return await interaction.followup.send("❌ Could not read snapshots from the node.", ephemeral=True)
+    if name in cur:
+        return await interaction.followup.send("❌ A snapshot with that name already exists.", ephemeral=True)
+    if len(cur) >= SNAP_MAX:
+        return await interaction.followup.send(f"❌ Limit reached ({SNAP_MAX}). Delete one with `/vps snapshot_delete`.", ephemeral=True)
+    rc, out = await lx(nid, "snapshot", "create", container_id, name, timeout=600)
+    if rc != 0:
+        rc, out = await lx(nid, "snapshot", container_id, name, timeout=600)
+    await interaction.followup.send(f"✅ Snapshot **{name}** saved." if rc == 0 else f"❌ Snapshot failed:\n{_codeblock(out, 800)}",
+                                    ephemeral=True)
 
 
-async def manage_embed(cid, v, tab="summary"):
+@vps_g.command(name="snapshot_list", description="List the snapshots of your VPS")
+@app_commands.describe(container_id="Your VPS container ID")
+@app_commands.autocomplete(container_id=cid_autocomplete)
+async def snap_list(interaction: discord.Interaction, container_id: str):
+    v = await _snap_guard(interaction, container_id)
+    if v is None:
+        return
+    cur = await _snap_list(v.get("node_id"), container_id)
+    if cur is None:
+        return await interaction.followup.send("❌ Could not read snapshots from the node.", ephemeral=True)
+    await interaction.followup.send(("📸 Snapshots: " + ", ".join(f"`{x}`" for x in cur) + f"\n({len(cur)}/{SNAP_MAX})")
+                                    if cur else "📭 No snapshots yet. Use `/vps snapshot_create`.", ephemeral=True)
+
+
+@vps_g.command(name="snapshot_restore", description="Restore your VPS to a snapshot (current data is lost)")
+@app_commands.describe(container_id="Your VPS container ID", name="Snapshot name")
+@app_commands.autocomplete(container_id=cid_autocomplete)
+async def snap_restore(interaction: discord.Interaction, container_id: str, name: str):
+    v = await _snap_guard(interaction, container_id)
+    if v is None:
+        return
+    nid = v.get("node_id")
+    if name not in (await _snap_list(nid, container_id) or []):
+        return await interaction.followup.send("❌ Snapshot not found. See `/vps snapshot_list`.", ephemeral=True)
+    rc, out = await lx(nid, "restore", container_id, name, timeout=600)
+    if rc != 0:
+        rc, out = await lx(nid, "snapshot", "restore", container_id, name, timeout=600)
+    if rc != 0:
+        return await interaction.followup.send(f"❌ Restore failed:\n{_codeblock(out, 800)}", ephemeral=True)
+    await vm_start(container_id)
+    await interaction.followup.send(f"✅ Restored to **{name}**. Use `/regen_sshx` for a fresh shell link.", ephemeral=True)
+
+
+@vps_g.command(name="snapshot_delete", description="Delete a snapshot of your VPS")
+@app_commands.describe(container_id="Your VPS container ID", name="Snapshot name")
+@app_commands.autocomplete(container_id=cid_autocomplete)
+async def snap_delete(interaction: discord.Interaction, container_id: str, name: str):
+    v = await _snap_guard(interaction, container_id)
+    if v is None:
+        return
+    nid = v.get("node_id")
+    if name not in (await _snap_list(nid, container_id) or []):
+        return await interaction.followup.send("❌ Snapshot not found.", ephemeral=True)
+    rc, out = await lx(nid, "delete", f"{container_id}/{name}", timeout=300)
+    if rc != 0:
+        rc, out = await lx(nid, "snapshot", "delete", container_id, name, timeout=300)
+    await interaction.followup.send(f"🗑️ Snapshot **{name}** deleted." if rc == 0 else f"❌ Failed:\n{_codeblock(out, 800)}",
+                                    ephemeral=True)
+
+
+tree.add_command(vps_g)
+
+
+# =====================================================
+#                       /manage
+# =====================================================
+_MANAGE_TOOLS = ["tool.cpu", "tool.ram", "tool.disk", "tool.network", "tool.processes", "tool.listening",
+                 "tool.uptime", "tool.logs", "tool.speedtest", "docker.status", "docker.ps", "tool.update",
+                 "tool.cleanup", "install.docker", "install.nodejs", "install.python", "install.java"]
+
+
+async def _manage_embed(cid, v):
     running = await vm_running(cid)
-    node = v.get("node", "-")
-    name = v.get("plan", "?")
-    kind = "LXC container" if v.get("backend") == "lxc" else ("Docker container" if _docker_on(v.get("node_id")) else "Local")
-    status = "running" if running else "stopped"
-    e = discord.Embed(color=GREEN if running else RED,
-                      title=f"{'🟢' if running else '🔴'}  Virtual Machine {cid} ({name}) on node '{node}'")
-    cpus = v.get("cpus") or "?"
-    ram_mib = _size_mib(v.get("ram")) if v.get("ram") else None
-    tab_name = next((t[1] for t in PVE_TABS if t[0] == tab), "Summary")
-    e.set_author(name=f"{BOT_NAME} • Virtual Environment  ›  Datacenter  ›  {node}  ›  {cid}  ›  {tab_name}")
-
-    if tab == "summary":
-        cpu = used = total = None
-        if running:
-            try:
-                cpu, used, total = _parse_usage(await asyncio.wait_for(vm_stats(cid), 10), v)
-            except Exception:
-                pass
-        total = total or ram_mib
-        cpu_line = f"{_pbar(cpu)} {cpu:5.1f}% of {cpus} CPU(s)" if cpu is not None else f"{'n/a':>29} of {cpus} CPU(s)"
-        if used is not None and total:
-            mem_line = f"{_pbar(used / total * 100)} {used / total * 100:5.1f}% ({_fmt_mib(used)} of {_fmt_mib(total)})"
-        else:
-            mem_line = f"n/a (of {_fmt_mib(ram_mib)})" if ram_mib else "n/a"
-        up = fmt_uptime(await vm_uptime(cid)) if running else "-"
-        rows = [
-            ("Status", status),
-            ("HA State", "none"),
-            ("Node", node),
-            ("CPU usage", cpu_line),
-            ("Memory usage", mem_line),
-            ("Bootdisk size", str(v.get("disk", "?")).upper().replace("G", " GiB") if v.get("disk") else "?"),
-            ("Uptime", up),
-            ("IPs", _port_share_ip(v)),
-        ]
-        e.description = "```ini\n" + "\n".join(f"{k:<14}: {val}" for k, val in rows) + "\n```"
-        e.add_field(name="⏳ Expiry", value=expiry_text(v), inline=False)
-        notes = v.get("note")
-        if notes:
-            e.add_field(name="⚠️ Notes", value=str(notes)[:500], inline=False)
-    elif tab == "console":
-        e.description = ("```ini\nConsole       : sshx (web terminal)\nProtocol      : SSH / xterm.js\n```\n"
-                         "Neeche **🖥️ Console** button dabao - sshx link tumhare DM me aayega.\n"
-                         "SSH info ke liye **SSH** button use karo.")
-    elif tab == "hardware":
-        rows = [
-            ("Memory", f"{str(v.get('ram', '?')).upper()}"),
-            ("Processors", f"{cpus} (1 sockets, {cpus} cores)"),
-            ("BIOS", "Default (SeaBIOS)"),
-            ("Machine", "Default (i440fx)"),
-            ("Hard Disk (rootfs)", f"{node}-local:{cid}/rootfs, size={str(v.get('disk', '?')).upper()}"),
-            ("Network Device (net0)", "virtio, bridge=vmbr0, firewall=1"),
-            ("OS Type", f"Linux ({v.get('os', 'ubuntu22')})"),
-            ("Type", kind),
-        ]
-        e.description = "```ini\n" + "\n".join(f"{k:<22}: {val}" for k, val in rows) + "\n```"
-    elif tab == "network":
-        e.description = "```ini\n" + "\n".join([
-            f"{'Bridge':<14}: vmbr0",
-            f"{'Model':<14}: virtio",
-            f"{'IPv4 (shared)':<14}: {_port_share_ip(v)}",
-            f"{'Firewall':<14}: enabled",
-        ]) + "\n```"
-        ps = ports_of(v)
-        e.add_field(name=f"🔌 Port Forwards ({len(ps)})", value=ports_text(v)[:1000], inline=False)
-    elif tab == "options":
-        e.description = "```ini\n" + "\n".join([
-            f"{'Name':<18}: {name}",
-            f"{'Start at boot':<18}: {'Yes' if v.get('vouched') else 'No (/vouch required)'}",
-            f"{'Backend':<18}: {kind}",
-            f"{'Protection':<18}: No",
-            f"{'Owner':<18}: {v.get('owner')}",
-        ]) + "\n```"
-        e.add_field(name="👤 Owner", value=f"<@{v['owner']}>")
-        if v.get("created"):
-            e.add_field(name="📅 Created", value=f"<t:{int(v['created'])}:R>")
-        e.add_field(name="⏳ Expiry", value=expiry_text(v), inline=False)
-    e.set_footer(text=f"{BOT_NAME} • Proxmox-style VM Panel • /manage")
-    e.timestamp = discord.utils.utcnow()
+    e = discord.Embed(title=f"🎛️ Manage • {v.get('nick') or cid}", color=GREEN if running else RED,
+                      description=f"{'🟢 **Online**' if running else '🔴 **Offline**'} • `{cid}`")
+    e.add_field(name="🧩 Plan", value=v.get("plan", "-"))
+    e.add_field(name="🧱 Engine", value=_engine_name(v))
+    e.add_field(name="🌐 Node", value=f"`{v.get('node', '-')}`")
+    if res_str(v):
+        e.add_field(name="💾 Resources", value=res_str(v), inline=False)
+    if running:
+        e.add_field(name="⏱️ Uptime", value=fmt_uptime(await vm_uptime(cid)))
+    e.add_field(name="⏳ Expiry", value=expiry_text(v))
+    e.add_field(name="🌐 Shared IPv4", value=f"`{_port_share_ip(v)}`")
+    ps = ports_of(v)
+    if ps:
+        e.add_field(name=f"🔌 Ports ({len(ps)})", value=ports_text(v)[:1000], inline=False)
+    e.set_footer(text=f"{BOT_NAME} • /manage • buttons work only for you")
     return e
 
 
-class ConfirmDeleteView(discord.ui.View):
-    def __init__(self, cid, owner_id):
-        super().__init__(timeout=60)
-        self.cid, self.owner_id = cid, owner_id
+class ToolSelect(discord.ui.Select):
+    def __init__(self, mv):
+        self.mv = mv
+        opts = [discord.SelectOption(label=TOOLS[k][0][:100], value=k, description=TOOLS[k][1][:100]) for k in _MANAGE_TOOLS]
+        super().__init__(placeholder="🧰 Run a tool inside your VPS", options=opts, row=2)
 
-    @discord.ui.button(label="Yes, destroy", emoji="🗑️", style=discord.ButtonStyle.danger)
-    async def yes(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.user.id != self.owner_id and not is_admin(interaction):
+    async def callback(self, interaction: discord.Interaction):
+        if await self.mv._guard(interaction) is None:
+            return
+        await run_tool(interaction, self.mv.cid, self.values[0])
+
+
+class VpsSelect(discord.ui.Select):
+    def __init__(self, mv, vps_ids):
+        self.mv = mv
+        db = load()
+        opts = [discord.SelectOption(label=(db["vps"][c].get("nick") or c)[:100], value=c, description=db["vps"][c].get("plan", "")[:100])
+                for c in vps_ids[:25] if c in db["vps"]]
+        super().__init__(placeholder="Switch VPS", options=opts, row=3)
+
+    async def callback(self, interaction: discord.Interaction):
+        if interaction.user.id != self.mv.owner_id:
             return await interaction.response.send_message("❌ This panel is not yours.", ephemeral=True)
+        self.mv.cid = self.values[0]
+        await interaction.response.defer()
+        v = load()["vps"].get(self.mv.cid)
+        if v:
+            await interaction.edit_original_response(embed=await _manage_embed(self.mv.cid, v), view=self.mv)
+
+
+class ConfirmDelete(discord.ui.View):
+    def __init__(self, owner_id, cid):
+        super().__init__(timeout=60)
+        self.owner_id, self.cid = owner_id, cid
+
+    @discord.ui.button(label="Yes, delete forever", emoji="🗑️", style=discord.ButtonStyle.danger)
+    async def yes(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.owner_id:
+            return await interaction.response.send_message("❌ Not yours.", ephemeral=True)
         v = load()["vps"].get(self.cid)
         if not v:
             return await interaction.response.send_message("❌ VPS not found.", ephemeral=True)
@@ -4661,167 +4883,806 @@ class ConfirmDeleteView(discord.ui.View):
         await interaction.response.edit_message(content="✅ Cancelled - your VPS is safe.", embed=None, view=None)
 
 
-class TabSelect(discord.ui.Select):
-    def __init__(self, cur):
-        opts = [discord.SelectOption(label=n, value=k, emoji=ic, default=(k == cur)) for k, n, ic in PVE_TABS]
-        super().__init__(placeholder="Tabs: Summary / Console / Hardware / Network / Options", options=opts, row=2)
-
-    async def callback(self, interaction: discord.Interaction):
-        view = self.view
-        v = load()["vps"].get(view.cid)
-        if not v:
-            return await interaction.response.send_message("❌ This VPS no longer exists.", ephemeral=True)
-        view.tab = self.values[0]
-        for o in self.options:
-            o.default = (o.value == view.tab)
-        await interaction.response.defer()
-        await interaction.edit_original_response(embed=await manage_embed(view.cid, v, view.tab), view=view)
-
-
 class ManageView(discord.ui.View):
-    """Proxmox-style toolbar: Start | Shutdown | Reboot | Console | Refresh  +  More buttons + tab select."""
+    def __init__(self, owner_id, cid, vps_ids):
+        super().__init__(timeout=900)
+        self.owner_id, self.cid, self.message = owner_id, cid, None
+        self.add_item(ToolSelect(self))
+        if len(vps_ids) > 1:
+            self.add_item(VpsSelect(self, vps_ids))
 
-    def __init__(self, cid, owner_id, tab="summary"):
-        super().__init__(timeout=600)
-        self.cid, self.owner_id, self.tab = cid, owner_id, tab
-        self.add_item(TabSelect(tab))
-
-    async def interaction_check(self, interaction: discord.Interaction):
-        if interaction.user.id == self.owner_id or is_admin(interaction):
-            return True
-        await interaction.response.send_message("❌ This panel is not yours.", ephemeral=True)
-        return False
-
-    async def _rec(self, interaction):
+    async def _guard(self, interaction):
+        if interaction.user.id != self.owner_id and not is_admin(interaction):
+            await interaction.response.send_message("❌ This panel is not yours. Use `/manage`.", ephemeral=True)
+            return None
         v = load()["vps"].get(self.cid)
         if not v:
             await interaction.response.send_message("❌ This VPS no longer exists.", ephemeral=True)
+            return None
         return v
 
-    # ---- row 0: toolbar ----
+    async def on_timeout(self):
+        try:
+            if self.message:
+                await self.message.edit(view=None)
+        except Exception:
+            pass
+
     @discord.ui.button(label="Start", emoji="▶️", style=discord.ButtonStyle.success, row=0)
     async def b_start(self, interaction: discord.Interaction, button: discord.ui.Button):
-        v = await self._rec(interaction)
+        v = await self._guard(interaction)
         if v is None:
             return
         if REQUIRE_VOUCH and not v.get("vouched"):
             return await interaction.response.send_message(f"❌ First run `/vouch {self.cid}`.", ephemeral=True)
-        if await check_active(interaction, v, self.cid):
-            await flow_start(interaction, self.cid, v)
+        if not await check_active(interaction, v, self.cid):
+            return
+        await flow_start(interaction, self.cid, v)
 
-    @discord.ui.button(label="Shutdown", emoji="🛑", style=discord.ButtonStyle.danger, row=0)
+    @discord.ui.button(label="Stop", emoji="⏹️", style=discord.ButtonStyle.danger, row=0)
     async def b_stop(self, interaction: discord.Interaction, button: discord.ui.Button):
-        v = await self._rec(interaction)
+        v = await self._guard(interaction)
         if v is not None:
             await flow_stop(interaction, self.cid, v)
 
-    @discord.ui.button(label="Reboot", emoji="🔄", style=discord.ButtonStyle.primary, row=0)
+    @discord.ui.button(label="Restart", emoji="🔄", style=discord.ButtonStyle.primary, row=0)
     async def b_restart(self, interaction: discord.Interaction, button: discord.ui.Button):
-        v = await self._rec(interaction)
+        v = await self._guard(interaction)
         if v is not None and await check_active(interaction, v, self.cid):
             await flow_restart(interaction, self.cid, v)
 
-    @discord.ui.button(label="Console", emoji="🖥️", style=discord.ButtonStyle.secondary, row=0)
+    @discord.ui.button(label="Shell link", emoji="🔑", style=discord.ButtonStyle.primary, row=0)
     async def b_sshx(self, interaction: discord.Interaction, button: discord.ui.Button):
-        v = await self._rec(interaction)
+        v = await self._guard(interaction)
         if v is not None and await check_active(interaction, v, self.cid):
             await flow_regen(interaction, self.cid, v)
 
-    @discord.ui.button(label="Refresh", emoji="📊", style=discord.ButtonStyle.secondary, row=0)
+    @discord.ui.button(label="Status", emoji="📊", style=discord.ButtonStyle.secondary, row=0)
+    async def b_status(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if await self._guard(interaction) is not None:
+            await status.callback(interaction, self.cid)
+
+    @discord.ui.button(label="Renew", emoji="🔁", style=discord.ButtonStyle.secondary, row=1)
+    async def b_renew(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if await self._guard(interaction) is not None:
+            await renew.callback(interaction, self.cid)
+
+    @discord.ui.button(label="Upgrade", emoji="⬆️", style=discord.ButtonStyle.secondary, row=1)
+    async def b_upgrade(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if await self._guard(interaction) is not None:
+            await upgrade.callback(interaction, self.cid)
+
+    @discord.ui.button(label="Rebuild", emoji="🧱", style=discord.ButtonStyle.secondary, row=1)
+    async def b_rebuild(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if await self._guard(interaction) is not None:
+            await rebuild.callback(interaction, self.cid)
+
+    @discord.ui.button(label="Delete", emoji="🗑️", style=discord.ButtonStyle.danger, row=1)
+    async def b_delete(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if await self._guard(interaction) is None:
+            return
+        await interaction.response.send_message(
+            f"⚠️ Delete `{self.cid}` and **all its data** permanently?",
+            view=ConfirmDelete(interaction.user.id, self.cid), ephemeral=True)
+
+    @discord.ui.button(label="Refresh", emoji="♻️", style=discord.ButtonStyle.secondary, row=1)
     async def b_refresh(self, interaction: discord.Interaction, button: discord.ui.Button):
-        v = await self._rec(interaction)
+        v = await self._guard(interaction)
         if v is None:
             return
         await interaction.response.defer()
-        await interaction.edit_original_response(embed=await manage_embed(self.cid, v, self.tab), view=self)
-
-    # ---- row 1: "More" menu ----
-    @discord.ui.button(label="SSH", emoji="🔑", style=discord.ButtonStyle.secondary, row=1)
-    async def b_ssh(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await ssh_info.callback(interaction, self.cid)
-
-    @discord.ui.button(label="Ports", emoji="🔌", style=discord.ButtonStyle.secondary, row=1)
-    async def b_ports(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await port_list.callback(interaction, self.cid)
-
-    @discord.ui.button(label="Docker", emoji="🐳", style=discord.ButtonStyle.secondary, row=1)
-    async def b_docker(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await docker_install.callback(interaction, self.cid)
-
-    @discord.ui.button(label="Renew", emoji="🔁", style=discord.ButtonStyle.success, row=1)
-    async def b_renew(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await renew.callback(interaction, self.cid)
-
-    @discord.ui.button(label="Resize", emoji="⬆️", style=discord.ButtonStyle.primary, row=1)
-    async def b_upgrade(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await upgrade.callback(interaction, self.cid)
-
-    # ---- row 3: reinstall / destroy ----
-    @discord.ui.button(label="Reinstall OS", emoji="🧱", style=discord.ButtonStyle.secondary, row=3)
-    async def b_rebuild(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await rebuild.callback(interaction, self.cid)
-
-    @discord.ui.button(label="Remove", emoji="🗑️", style=discord.ButtonStyle.danger, row=3)
-    async def b_delete(self, interaction: discord.Interaction, button: discord.ui.Button):
-        e = discord.Embed(title="⚠️ Confirm: Destroy VM?", color=RED,
-                          description=f"Virtual Machine `{self.cid}` aur uska **saara data** permanently delete ho jayega.")
-        await interaction.response.send_message(embed=e, view=ConfirmDeleteView(self.cid, interaction.user.id), ephemeral=True)
+        await interaction.edit_original_response(embed=await _manage_embed(self.cid, v), view=self)
 
 
-class ManagePick(discord.ui.Select):
-    def __init__(self, owner_id, items):
-        opts = [discord.SelectOption(label=f"{c} • {v.get('plan', '?')}"[:100], value=c) for c, v in items[:25]]
-        super().__init__(placeholder="Choose a VPS to manage", options=opts)
-        self.owner_id = owner_id
-
-    async def callback(self, interaction: discord.Interaction):
-        if interaction.user.id != self.owner_id:
-            return await interaction.response.send_message("❌ This panel is not yours.", ephemeral=True)
-        cid = self.values[0]
-        v = load()["vps"].get(cid)
-        if not v:
-            return await interaction.response.send_message("❌ VPS not found.", ephemeral=True)
-        await interaction.response.defer()
-        await interaction.edit_original_response(embed=await manage_embed(cid, v), view=ManageView(cid, self.owner_id))
-
-
-class ManagePickView(discord.ui.View):
-    def __init__(self, owner_id, items):
-        super().__init__(timeout=300)
-        self.add_item(ManagePick(owner_id, items))
-
-
-@tree.command(name="manage", description="Open the VPS control panel (start, stop, renew, upgrade, ports, docker...)")
-@app_commands.describe(container_id="Leave empty to pick from your VPS")
-@app_commands.autocomplete(container_id=cid_autocomplete)
-async def manage(interaction: discord.Interaction, container_id: str = None):
+async def _open_manage(interaction, container_id):
     db = load()
+    uid = str(interaction.user.id)
+    mine = [c for c, v in db["vps"].items() if v["owner"] == uid]
     if container_id:
         if await check_owner(interaction, container_id) is None:
             return
-        items = [(container_id, db["vps"][container_id])]
+        cid = container_id
+    elif mine:
+        cid = mine[0]
     else:
-        items = [(c, v) for c, v in db["vps"].items() if v.get("owner") == str(interaction.user.id)]
-        if not items:
-            return await interaction.response.send_message("You have no VPS yet. Use `/buy` or `/claim`.", ephemeral=True)
+        return await interaction.response.send_message("📭 You have no VPS yet. Use `/claim` or `/buy`.", ephemeral=True)
     await interaction.response.defer(ephemeral=True)
-    if len(items) == 1:
-        cid, v = items[0]
-        return await interaction.followup.send(embed=await manage_embed(cid, v),
-                                               view=ManageView(cid, interaction.user.id), ephemeral=True)
-    e = discord.Embed(title="🖥️ Virtual Environment — Select VM", color=BLUE,
-                      description="You have several VPS. Pick one from the menu below.")
-    e.set_footer(text=f"{BOT_NAME} • VPS Manager • /manage")
-    await interaction.followup.send(embed=e, view=ManagePickView(interaction.user.id, items), ephemeral=True)
+    view = ManageView(interaction.user.id, cid, mine if len(mine) > 1 else [cid])
+    view.message = await interaction.followup.send(embed=await _manage_embed(cid, load()["vps"][cid]),
+                                                   view=view, ephemeral=True, wait=True)
+
+
+@tree.command(name="manage", description="Open your VPS control panel (start, stop, tools, upgrade, renew...)")
+@app_commands.describe(container_id="VPS to manage (optional)")
+@app_commands.autocomplete(container_id=cid_autocomplete)
+async def manage(interaction: discord.Interaction, container_id: str = None):
+    await _open_manage(interaction, container_id)
+
+
+@tree.command(name="panel", description="Same as /manage - your VPS control panel")
+@app_commands.describe(container_id="VPS to manage (optional)")
+@app_commands.autocomplete(container_id=cid_autocomplete)
+async def panel_cmd(interaction: discord.Interaction, container_id: str = None):
+    await _open_manage(interaction, container_id)
+
+
+# =====================================================
+#                       /info
+# =====================================================
+info_g = app_commands.Group(name="info", description="Bot and server information")
+_RULES = ("1️⃣ One VPS per member - no sharing of accounts.\n"
+          "2️⃣ No mining, DDoS, scanning, spam or any illegal use.\n"
+          "3️⃣ No fake invites - invites must be real members.\n"
+          f"4️⃣ Renew every {RENEW_DAYS} days with `/renew`, or the VPS is deleted.\n"
+          "5️⃣ Admins may stop or delete a VPS that breaks the rules.")
+
+
+@info_g.command(name="ping", description="Bot latency")
+async def info_ping(interaction: discord.Interaction):
+    await interaction.response.send_message(f"🏓 Pong! **{round(bot.latency * 1000)} ms**", ephemeral=True)
+
+
+@info_g.command(name="about", description="About this bot")
+async def info_about(interaction: discord.Interaction):
+    e = discord.Embed(title=f"🤖 {BOT_NAME}", color=BLUE,
+                      description="Free VPS hosting bot. Earn invites, claim a Linux VPS (LXC with Docker inside), "
+                                  "and manage it from Discord with `/manage`.")
+    e.add_field(name="🧱 Engine", value=f"LXC ({LXC_LOCAL_BIN})" if LXC_LOCAL_BIN else "Docker / LXC per node")
+    e.add_field(name="⏱️ Uptime", value=fmt_uptime(time.time() - _BOT_STARTED))
+    e.add_field(name="📚 Help", value="`/help`")
+    await interaction.response.send_message(embed=e, ephemeral=True)
+
+
+@info_g.command(name="stats", description="Bot statistics")
+async def info_stats(interaction: discord.Interaction):
+    total, running = _vps_counts()
+    db = load()
+    e = discord.Embed(title="📈 Statistics", color=BLUE)
+    e.add_field(name="📦 VPS created", value=str(total))
+    e.add_field(name="🖥️ VPS running", value=str(running))
+    e.add_field(name="🌐 Nodes", value=str(len(db["nodes"])))
+    e.add_field(name="👥 Users with a VPS", value=str(len({v["owner"] for v in db["vps"].values()})))
+    e.add_field(name="🏠 Servers", value=str(len(bot.guilds)))
+    e.add_field(name="🏓 Ping", value=f"{round(bot.latency * 1000)} ms")
+    await interaction.response.send_message(embed=e, ephemeral=True)
+
+
+@info_g.command(name="serverinfo", description="Information about this Discord server")
+async def info_server(interaction: discord.Interaction):
+    g = interaction.guild
+    if not g:
+        return await interaction.response.send_message("❌ Use this inside a server.", ephemeral=True)
+    e = discord.Embed(title=f"🏠 {g.name}", color=BLUE)
+    e.add_field(name="👥 Members", value=str(g.member_count))
+    e.add_field(name="💬 Channels", value=str(len(g.channels)))
+    e.add_field(name="🎭 Roles", value=str(len(g.roles)))
+    e.add_field(name="👑 Owner", value=f"<@{g.owner_id}>")
+    e.add_field(name="📅 Created", value=f"<t:{int(g.created_at.timestamp())}:R>")
+    if g.icon:
+        e.set_image(url=g.icon.url)
+    await interaction.response.send_message(embed=e, ephemeral=True)
+
+
+@info_g.command(name="userinfo", description="Information about a member")
+@app_commands.describe(user="Member (default: you)")
+async def info_user(interaction: discord.Interaction, user: discord.Member = None):
+    m = user or interaction.user
+    db = load()
+    e = discord.Embed(title=f"👤 {m.display_name}", color=BLUE)
+    e.set_thumbnail(url=m.display_avatar.url)
+    e.add_field(name="🆔 ID", value=f"`{m.id}`")
+    e.add_field(name="📅 Account created", value=f"<t:{int(m.created_at.timestamp())}:R>")
+    if getattr(m, "joined_at", None):
+        e.add_field(name="📥 Joined server", value=f"<t:{int(m.joined_at.timestamp())}:R>")
+    e.add_field(name="📨 Invites", value=str(db["invites"].get(str(m.id), 0)))
+    e.add_field(name="📦 VPS", value=str(sum(1 for v in db["vps"].values() if v["owner"] == str(m.id))))
+    await interaction.response.send_message(embed=e, ephemeral=True)
+
+
+@info_g.command(name="avatar", description="Show someone's avatar")
+@app_commands.describe(user="Member (default: you)")
+async def info_avatar(interaction: discord.Interaction, user: discord.Member = None):
+    m = user or interaction.user
+    e = discord.Embed(title=f"🖼️ {m.display_name}", color=BLUE)
+    e.set_image(url=m.display_avatar.url)
+    await interaction.response.send_message(embed=e, ephemeral=True)
+
+
+@info_g.command(name="membercount", description="How many members this server has")
+async def info_members(interaction: discord.Interaction):
+    g = interaction.guild
+    await interaction.response.send_message(f"👥 **{g.member_count if g else '?'}** members", ephemeral=True)
+
+
+@info_g.command(name="time", description="Current time (UTC and IST)")
+async def info_time(interaction: discord.Interaction):
+    now = datetime.now(timezone.utc)
+    ist = now.astimezone(timezone(timedelta(hours=5, minutes=30)))
+    await interaction.response.send_message(
+        f"🕒 UTC: **{now:%Y-%m-%d %H:%M:%S}**\n🇮🇳 IST: **{ist:%Y-%m-%d %H:%M:%S}**", ephemeral=True)
+
+
+@info_g.command(name="botinvite", description="Link to add this bot to another server")
+async def info_botinvite(interaction: discord.Interaction):
+    url = discord.utils.oauth_url(
+        bot.user.id, scopes=("bot", "applications.commands"),
+        permissions=discord.Permissions(view_channel=True, send_messages=True, embed_links=True, manage_guild=True))
+    await interaction.response.send_message(f"🔗 {url}", ephemeral=True)
+
+
+@info_g.command(name="rules", description="Server and VPS rules")
+async def info_rules(interaction: discord.Interaction):
+    await interaction.response.send_message(embed=discord.Embed(title="📜 Rules", description=_RULES, color=GOLD), ephemeral=True)
+
+
+@info_g.command(name="faq", description="Frequently asked questions")
+async def info_faq(interaction: discord.Interaction):
+    e = discord.Embed(title="❓ FAQ", color=BLUE)
+    e.add_field(name="How do I get a VPS?", value="Invite real members, then use `/claim` or `/buy`.", inline=False)
+    e.add_field(name="Why do my invites become 0?", value="Claiming a VPS uses all your invites. Earn new ones for `/renew` and `/upgrade`.", inline=False)
+    e.add_field(name="Can I run Docker?", value="Yes - every LXC VPS has Docker installed (`/docker status`).", inline=False)
+    e.add_field(name="How do I open my server's port?", value="`/port_add` (Minecraft, game servers...).", inline=False)
+    e.add_field(name="My VPS is stopped?", value=f"It may have expired. `/renew` within {EXPIRE_GRACE_DAYS} days.", inline=False)
+    await interaction.response.send_message(embed=e, ephemeral=True)
+
+
+@info_g.command(name="howto", description="Step by step: get and use your VPS")
+async def info_howto(interaction: discord.Interaction):
+    e = discord.Embed(title="🚀 How to get your VPS", color=GREEN, description=(
+        "1️⃣ Invite real members - `/invites` shows your score\n"
+        "2️⃣ `/plans` to see plans, then `/claim` or `/buy`\n"
+        "3️⃣ `/vouch` once, then `/start` - the shell link arrives in your DM\n"
+        "4️⃣ `/manage` is your control panel (start, stop, tools, upgrade)\n"
+        f"5️⃣ `/renew` every {RENEW_DAYS} days, `/upgrade` for a bigger plan"))
+    await interaction.response.send_message(embed=e, ephemeral=True)
+
+
+@info_g.command(name="nodes", description="Which nodes are online and how many VPS they host")
+async def info_nodes(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    db = load()
+    ns = sorted_nodes(db)
+    if not ns:
+        return await interaction.followup.send("No nodes yet.", ephemeral=True)
+    alive = await asyncio.gather(*(_node_alive(n) for n in ns[:25]))
+    lines = []
+    for n, ok in zip(ns, alive):
+        cnt = sum(1 for v in db["vps"].values() if str(v.get("node_id")) == n["id"])
+        lines.append(f"{'🟢' if ok else '🔴'} **{node_label(n)}** • {cnt} VPS • {'LXC' if _node_lxc(n['id']) else 'Docker'}")
+    await interaction.followup.send(embed=discord.Embed(title="🌐 Nodes", description="\n".join(lines), color=BLUE), ephemeral=True)
+
+
+tree.add_command(info_g)
+
+
+# =====================================================
+#                       /fun
+# =====================================================
+fun_g = app_commands.Group(name="fun", description="Games and small utilities")
+_JOKES = ["Why do programmers prefer dark mode? Because light attracts bugs.",
+          "There are 10 kinds of people: those who understand binary and those who don't.",
+          "A SQL query walks into a bar, sees two tables and asks: 'Can I join you?'",
+          "It works on my machine! - every developer ever.",
+          "!false - it's funny because it's true."]
+_QUOTES = ["Talk is cheap. Show me the code. - Linus Torvalds",
+           "First, solve the problem. Then, write the code. - John Johnson",
+           "Simplicity is the soul of efficiency. - Austin Freeman",
+           "Make it work, make it right, make it fast. - Kent Beck"]
+_FACTS = ["The first computer bug was a real moth found in a relay in 1947.",
+          "Linux powers the vast majority of web servers and all of the top supercomputers.",
+          "The first domain name ever registered was symbolics.com (1985).",
+          "The '@' sign in email addresses was chosen by Ray Tomlinson in 1971."]
+_BALL = ["Yes.", "No.", "Maybe.", "Definitely!", "Ask again later.", "I doubt it.", "Absolutely.", "Not a chance."]
+
+
+@fun_g.command(name="coinflip", description="Flip a coin")
+async def fun_coin(interaction: discord.Interaction):
+    await interaction.response.send_message(random.choice(["🪙 **Heads**", "🪙 **Tails**"]))
+
+
+@fun_g.command(name="dice", description="Roll a dice")
+@app_commands.describe(sides="Number of sides (default 6)")
+async def fun_dice(interaction: discord.Interaction, sides: app_commands.Range[int, 2, 1000] = 6):
+    await interaction.response.send_message(f"🎲 You rolled **{random.randint(1, sides)}** (d{sides})")
+
+
+@fun_g.command(name="eightball", description="Ask the magic 8-ball")
+@app_commands.describe(question="Your question")
+async def fun_ball(interaction: discord.Interaction, question: app_commands.Range[str, 1, 200]):
+    await interaction.response.send_message(f"🎱 **{question}**\n{random.choice(_BALL)}")
+
+
+@fun_g.command(name="choose", description="Pick one option for you")
+@app_commands.describe(options="Options separated by commas, e.g. pizza, burger, pasta")
+async def fun_choose(interaction: discord.Interaction, options: app_commands.Range[str, 1, 300]):
+    opts = [o.strip() for o in options.split(",") if o.strip()]
+    if len(opts) < 2:
+        return await interaction.response.send_message("❌ Give at least 2 options separated by commas.", ephemeral=True)
+    await interaction.response.send_message(f"🤔 I choose: **{random.choice(opts)}**")
+
+
+@fun_g.command(name="rps", description="Play rock paper scissors")
+@app_commands.describe(choice="Your move")
+@app_commands.choices(choice=[app_commands.Choice(name="Rock", value="rock"),
+                              app_commands.Choice(name="Paper", value="paper"),
+                              app_commands.Choice(name="Scissors", value="scissors")])
+async def fun_rps(interaction: discord.Interaction, choice: str):
+    bot_move = random.choice(["rock", "paper", "scissors"])
+    wins = {("rock", "scissors"), ("paper", "rock"), ("scissors", "paper")}
+    res = "🤝 Draw!" if choice == bot_move else ("🏆 You win!" if (choice, bot_move) in wins else "😈 I win!")
+    await interaction.response.send_message(f"You: **{choice}** • Me: **{bot_move}**\n{res}")
+
+
+@fun_g.command(name="random", description="Random number between two values")
+@app_commands.describe(low="Lowest number", high="Highest number")
+async def fun_random(interaction: discord.Interaction, low: int = 1, high: int = 100):
+    if low > high:
+        low, high = high, low
+    await interaction.response.send_message(f"🔢 **{random.randint(low, high)}** (between {low} and {high})")
+
+
+@fun_g.command(name="joke", description="A programmer joke")
+async def fun_joke(interaction: discord.Interaction):
+    await interaction.response.send_message("😄 " + random.choice(_JOKES))
+
+
+@fun_g.command(name="quote", description="A coding quote")
+async def fun_quote(interaction: discord.Interaction):
+    await interaction.response.send_message("💬 " + random.choice(_QUOTES))
+
+
+@fun_g.command(name="fact", description="A tech fact")
+async def fun_fact(interaction: discord.Interaction):
+    await interaction.response.send_message("📚 " + random.choice(_FACTS))
+
+
+@fun_g.command(name="password", description="Generate a strong random password (only you see it)")
+@app_commands.describe(length="Length 8-64 (default 16)")
+async def fun_password(interaction: discord.Interaction, length: app_commands.Range[int, 8, 64] = 16):
+    alphabet = "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%^&*-_"
+    pw = "".join(secrets.choice(alphabet) for _ in range(length))
+    await interaction.response.send_message(f"🔐 ||`{pw}`||", ephemeral=True)
+
+
+@fun_g.command(name="uuid", description="Generate a random UUID")
+async def fun_uuid(interaction: discord.Interaction):
+    await interaction.response.send_message(f"🆔 `{uuid.uuid4()}`", ephemeral=True)
+
+
+@fun_g.command(name="hash", description="Hash a text (md5, sha1, sha256, sha512)")
+@app_commands.describe(text="Text to hash", algo="Algorithm")
+@app_commands.choices(algo=[app_commands.Choice(name=a, value=a) for a in ("md5", "sha1", "sha256", "sha512")])
+async def fun_hash(interaction: discord.Interaction, text: app_commands.Range[str, 1, 500], algo: str = "sha256"):
+    digest = hashlib.new(algo, text.encode()).hexdigest()
+    await interaction.response.send_message(f"#️⃣ **{algo}**\n```{digest}```", ephemeral=True)
+
+
+@fun_g.command(name="base64", description="Encode or decode base64")
+@app_commands.describe(mode="encode or decode", text="Text")
+@app_commands.choices(mode=[app_commands.Choice(name="encode", value="encode"), app_commands.Choice(name="decode", value="decode")])
+async def fun_b64(interaction: discord.Interaction, mode: str, text: app_commands.Range[str, 1, 800]):
+    try:
+        out = (base64.b64encode(text.encode()).decode() if mode == "encode"
+               else base64.b64decode(text.encode(), validate=True).decode("utf-8", "replace"))
+    except Exception:
+        return await interaction.response.send_message("❌ That is not valid base64.", ephemeral=True)
+    await interaction.response.send_message(f"```{out[:1800]}```", ephemeral=True)
+
+
+_CALC_OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv,
+             ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod, ast.Pow: operator.pow,
+             ast.USub: operator.neg, ast.UAdd: operator.pos}
+
+
+def _calc_eval(node):
+    if isinstance(node, ast.Expression):
+        return _calc_eval(node.body)
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        return node.value
+    if isinstance(node, ast.BinOp) and type(node.op) in _CALC_OPS:
+        a, b = _calc_eval(node.left), _calc_eval(node.right)
+        if isinstance(node.op, ast.Pow) and abs(b) > 100:
+            raise ValueError("exponent too large")
+        res = _CALC_OPS[type(node.op)](a, b)
+    elif isinstance(node, ast.UnaryOp) and type(node.op) in _CALC_OPS:
+        res = _CALC_OPS[type(node.op)](_calc_eval(node.operand))
+    else:
+        raise ValueError("unsupported expression")
+    if abs(res) > 10 ** 200:
+        raise ValueError("number too large")
+    return res
+
+
+@fun_g.command(name="calc", description="Calculator, e.g. (5+3)*2")
+@app_commands.describe(expression="Math expression")
+async def fun_calc(interaction: discord.Interaction, expression: app_commands.Range[str, 1, 100]):
+    try:
+        res = _calc_eval(ast.parse(expression.strip(), mode="eval"))
+    except ZeroDivisionError:
+        return await interaction.response.send_message("❌ Division by zero.", ephemeral=True)
+    except Exception as ex:
+        return await interaction.response.send_message(f"❌ {ex}", ephemeral=True)
+    await interaction.response.send_message(f"🧮 `{expression}` = **{res}**")
+
+
+@fun_g.command(name="poll", description="Create a quick yes/no poll")
+@app_commands.describe(question="Poll question")
+async def fun_poll(interaction: discord.Interaction, question: app_commands.Range[str, 1, 250]):
+    await interaction.response.send_message(embed=discord.Embed(title="📊 Poll", description=question, color=PURPLE))
+    try:
+        msg = await interaction.original_response()
+        await msg.add_reaction("👍")
+        await msg.add_reaction("👎")
+    except discord.HTTPException:
+        pass
+
+
+async def _remind_later(user_id, minutes, text):
+    await asyncio.sleep(minutes * 60)
+    await _dm_user(user_id, discord.Embed(title="⏰ Reminder", description=text, color=GOLD))
+
+
+@fun_g.command(name="remind", description="Get a DM reminder later (lost if the bot restarts)")
+@app_commands.describe(minutes="In how many minutes (1-1440)", text="Reminder text")
+async def fun_remind(interaction: discord.Interaction, minutes: app_commands.Range[int, 1, 1440],
+                     text: app_commands.Range[str, 1, 300]):
+    _bg(_remind_later(interaction.user.id, minutes, text))
+    await interaction.response.send_message(f"⏰ OK, I will DM you in **{minutes} min**.", ephemeral=True)
+
+
+@fun_g.command(name="reverse", description="Reverse a text")
+@app_commands.describe(text="Text")
+async def fun_reverse(interaction: discord.Interaction, text: app_commands.Range[str, 1, 300]):
+    await interaction.response.send_message(text[::-1])
+
+
+tree.add_command(fun_g)
+
+
+# =====================================================
+#                  /sys  (admins only)
+# =====================================================
+class _AdminGroup(app_commands.Group):
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return is_admin(interaction)
+
+
+sys_g = _AdminGroup(name="sys", description="[Admin] Broadcast, search, block, maintenance, LXC tools")
+
+
+@sys_g.command(name="broadcast", description="DM a message to every VPS owner")
+@app_commands.describe(message="Message")
+async def sys_broadcast(interaction: discord.Interaction, message: app_commands.Range[str, 1, 1500]):
+    await interaction.response.defer(ephemeral=True)
+    owners = sorted({v["owner"] for v in load()["vps"].values()})
+    e = discord.Embed(title="📢 Announcement", description=message, color=GOLD)
+    e.set_footer(text=f"{BOT_NAME} • from the staff")
+    sent = 0
+    for uid in owners:
+        if await _dm_user(uid, e):
+            sent += 1
+        await asyncio.sleep(0.6)
+    await interaction.followup.send(f"✅ Sent to **{sent}/{len(owners)}** VPS owners.", ephemeral=True)
+
+
+@sys_g.command(name="announce", description="Post an announcement embed in a channel")
+@app_commands.describe(title="Title", message="Message", channel="Channel (default: here)")
+async def sys_announce(interaction: discord.Interaction, title: app_commands.Range[str, 1, 200],
+                       message: app_commands.Range[str, 1, 3000], channel: discord.TextChannel = None):
+    ch = channel or interaction.channel
+    try:
+        await ch.send(embed=discord.Embed(title=title, description=message, color=BLUE))
+    except discord.HTTPException as ex:
+        return await interaction.response.send_message(f"❌ Could not post: {ex}", ephemeral=True)
+    await interaction.response.send_message("✅ Posted.", ephemeral=True)
+
+
+def _vps_line(c, v):
+    return (f"`{c}` • <@{v['owner']}> • {v.get('nick') or v.get('plan', '-')} • "
+            f"{'LXC' if v.get('engine') == 'lxc' else 'Docker/local'}")
+
+
+@sys_g.command(name="vps_search", description="Find a VPS by ID, owner ID or nickname")
+@app_commands.describe(query="Part of the VPS ID, owner ID or nickname")
+async def sys_search(interaction: discord.Interaction, query: app_commands.Range[str, 1, 60]):
+    q = query.lower().strip("<@!>")
+    hits = [(c, v) for c, v in load()["vps"].items()
+            if q in c.lower() or q == v["owner"] or q in str(v.get("nick", "")).lower()]
+    await interaction.response.send_message("\n".join(_vps_line(c, v) for c, v in hits[:20]) or "📭 Nothing found.", ephemeral=True)
+
+
+@sys_g.command(name="vps_info", description="Full details of any VPS")
+@app_commands.describe(container_id="Container ID")
+@app_commands.autocomplete(container_id=cid_autocomplete)
+async def sys_vps_info(interaction: discord.Interaction, container_id: str):
+    v = load()["vps"].get(container_id)
+    if not v:
+        return await interaction.response.send_message("❌ VPS not found.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    running = await vm_running(container_id)
+    e = discord.Embed(title=f"🖥️ {container_id}", color=GREEN if running else RED)
+    e.add_field(name="👤 Owner", value=f"<@{v['owner']}>")
+    e.add_field(name="⚡ State", value="🟢 Running" if running else "🔴 Stopped")
+    e.add_field(name="🧱 Engine", value=_engine_name(v))
+    e.add_field(name="🌐 Node", value=f"`{v.get('node', '-')}`")
+    e.add_field(name="🧩 Plan", value=v.get("plan", "-"))
+    e.add_field(name="⏳ Expiry", value=expiry_text(v))
+    e.add_field(name="💾 Resources", value=res_str(v) or "-", inline=False)
+    await interaction.followup.send(embed=e, ephemeral=True)
+
+
+@sys_g.command(name="user_vps", description="List all VPS of a user")
+@app_commands.describe(user="User")
+async def sys_user_vps(interaction: discord.Interaction, user: discord.User):
+    mine = [(c, v) for c, v in load()["vps"].items() if v["owner"] == str(user.id)]
+    await interaction.response.send_message("\n".join(_vps_line(c, v) for c, v in mine) or "📭 No VPS.", ephemeral=True)
+
+
+@sys_g.command(name="transfer", description="Give a VPS to another user")
+@app_commands.describe(container_id="Container ID", user="New owner")
+@app_commands.autocomplete(container_id=cid_autocomplete)
+async def sys_transfer(interaction: discord.Interaction, container_id: str, user: discord.Member):
+    db = load()
+    v = db["vps"].get(container_id)
+    if not v:
+        return await interaction.response.send_message("❌ VPS not found.", ephemeral=True)
+    old = v["owner"]
+    v["owner"] = str(user.id)
+    save(db)
+    await _dm_user(user.id, discord.Embed(title="🎁 A VPS was transferred to you", color=GREEN,
+                                          description=f"VPS `{container_id}` is now yours. Open `/manage`."))
+    await interaction.response.send_message(f"✅ `{container_id}` moved from <@{old}> to {user.mention}.", ephemeral=True)
+
+
+@sys_g.command(name="block", description="Block a user from using the bot")
+@app_commands.describe(user="User", reason="Reason (optional)")
+async def sys_block(interaction: discord.Interaction, user: discord.User, reason: app_commands.Range[str, 0, 200] = ""):
+    if user.id in OWNER_IDS:
+        return await interaction.response.send_message("❌ You cannot block an owner.", ephemeral=True)
+    db = load()
+    db.setdefault("blocked", {})[str(user.id)] = reason
+    save(db)
+    await interaction.response.send_message(f"⛔ {user.mention} is blocked.", ephemeral=True)
+
+
+@sys_g.command(name="unblock", description="Unblock a user")
+@app_commands.describe(user="User")
+async def sys_unblock(interaction: discord.Interaction, user: discord.User):
+    db = load()
+    ok = (db.get("blocked") or {}).pop(str(user.id), None) is not None
+    save(db)
+    await interaction.response.send_message("✅ Unblocked." if ok else "ℹ️ That user was not blocked.", ephemeral=True)
+
+
+@sys_g.command(name="blocked", description="List blocked users")
+async def sys_blocked(interaction: discord.Interaction):
+    b = load().get("blocked") or {}
+    await interaction.response.send_message("\n".join(f"<@{u}> {r}" for u, r in b.items()) or "📭 Nobody is blocked.", ephemeral=True)
+
+
+@sys_g.command(name="maintenance", description="Turn maintenance mode on/off (only admins can use the bot)")
+@app_commands.describe(mode="on or off")
+@app_commands.choices(mode=[app_commands.Choice(name="on", value="on"), app_commands.Choice(name="off", value="off")])
+async def sys_maintenance(interaction: discord.Interaction, mode: str):
+    db = load()
+    db["maintenance"] = mode == "on"
+    save(db)
+    await interaction.response.send_message(f"🛠️ Maintenance mode **{mode.upper()}**.", ephemeral=True)
+
+
+async def _node_arg(interaction, node):
+    n = find_node(load(), node)
+    if n is None:
+        await interaction.followup.send("❌ Node not found. See `/nodes`.", ephemeral=True)
+    return n
+
+
+@sys_g.command(name="node_stats", description="CPU, RAM, disk and load of a node")
+@app_commands.describe(node="Node name")
+@app_commands.autocomplete(node=node_autocomplete)
+async def sys_node_stats(interaction: discord.Interaction, node: str):
+    await interaction.response.defer(ephemeral=True)
+    n = await _node_arg(interaction, node)
+    if n is None:
+        return
+    rc, out = await node_exec(n, ["bash", "-c", 'echo "CPU cores: $(nproc)"; free -h | head -2; df -h / | tail -1; uptime'], timeout=60)
+    await interaction.followup.send(embed=discord.Embed(title=f"📡 {node_label(n)}", description=_codeblock(out), color=BLUE), ephemeral=True)
+
+
+@sys_g.command(name="lxc_list", description="List the LXC containers on a node")
+@app_commands.describe(node="Node name")
+@app_commands.autocomplete(node=node_autocomplete)
+async def sys_lxc_list(interaction: discord.Interaction, node: str):
+    await interaction.response.defer(ephemeral=True)
+    n = await _node_arg(interaction, node)
+    if n is None:
+        return
+    if not _node_lxc(n["id"]):
+        return await interaction.followup.send("ℹ️ This node does not run LXC. Use `/sys lxc_setup`.", ephemeral=True)
+    rc, out = await lx(n["id"], "list", "-c", "ns4", timeout=60)
+    await interaction.followup.send(embed=discord.Embed(title=f"🧱 LXC on {node_label(n)}", description=_codeblock(out), color=BLUE), ephemeral=True)
+
+
+@sys_g.command(name="lxc_setup", description="[Owner] Install LXC (Incus) on a node so it hosts LXC VPS")
+@app_commands.describe(node="Node name")
+@app_commands.autocomplete(node=node_autocomplete)
+async def sys_lxc_setup(interaction: discord.Interaction, node: str):
+    global LXC_LOCAL_BIN
+    if not is_owner(interaction):
+        return await interaction.response.send_message("❌ Only owners can install software on a node.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    n = await _node_arg(interaction, node)
+    if n is None:
+        return
+    p = Panel(interaction, f"🧱 Installing LXC on {node_label(n)}", ephemeral=True)
+    await p.show(5, "📥 Installing Incus + preparing storage/network (5-15 min)...")
+    rc, out = await p.run(node_exec(n, ["bash", "-c", LXC_HOST_SCRIPT], timeout=2400), 10, "⚙️ Installing...", cap=90, step=2)
+    if rc != 0 or "LXC_READY" not in out:
+        return await p.fail(f"LXC setup failed:\n{_codeblock(out[-1500:], 1500)}")
+    b = await _node_detect_lxc(n)
+    db = load()
+    if n.get("type") == "ssh":
+        if b and n["id"] in db["nodes"]:
+            db["nodes"][n["id"]]["lxc"], db["nodes"][n["id"]]["lxc_bin"] = True, b
+            save(db)
+    elif b:
+        LXC_LOCAL_BIN = b
+    await p.show(100, f"✅ LXC ready ({b or 'check logs'}). New VPS on this node are LXC with Docker inside.", color=GREEN)
+
+
+@sys_g.command(name="lxc_detect", description="Re-check which nodes can run LXC")
+async def sys_lxc_detect(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    await _lxc_redetect_all()
+    db = load()
+    lines = [f"{'🧱 LXC' if _node_lxc(n['id']) else '🐳 Docker'} — {node_label(n)}" for n in sorted_nodes(db)]
+    await interaction.followup.send("\n".join(lines) or "No nodes.", ephemeral=True)
+
+
+@sys_g.command(name="errors", description="Show the last bot errors")
+async def sys_errors(interaction: discord.Interaction):
+    await interaction.response.send_message(_codeblock("\n".join(ERRORS[-8:]) or "No errors recorded."), ephemeral=True)
+
+
+@sys_g.command(name="sweep", description="Run the expiry + trial checks right now")
+async def sys_sweep(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+    await _expiry_sweep()
+    await _trial_sweep()
+    await interaction.followup.send("✅ Done.", ephemeral=True)
+
+
+@sys_g.command(name="db_backup", description="[Owner] Send the database file to your DM")
+async def sys_db_backup(interaction: discord.Interaction):
+    if not is_owner(interaction):
+        return await interaction.response.send_message("❌ Only owners can export the database (it holds secrets).", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    try:
+        await interaction.user.send(file=discord.File(DB_FILE, filename="vps_db_backup.json"))
+    except (discord.Forbidden, discord.HTTPException, FileNotFoundError) as ex:
+        return await interaction.followup.send(f"❌ Could not send: {ex}", ephemeral=True)
+    await interaction.followup.send("✅ Sent to your DM. Keep it private!", ephemeral=True)
+
+
+@sys_g.command(name="rename_node", description="Rename a node")
+@app_commands.describe(node="Node name", new_name="New name")
+@app_commands.autocomplete(node=node_autocomplete)
+async def sys_rename_node(interaction: discord.Interaction, node: str, new_name: app_commands.Range[str, 1, 20]):
+    db = load()
+    n = find_node(db, node)
+    if n is None:
+        return await interaction.response.send_message("❌ Node not found.", ephemeral=True)
+    new = new_name.strip().upper()
+    if any(node_label(x).lower() == new.lower() and x["id"] != n["id"] for x in db["nodes"].values()):
+        return await interaction.response.send_message("❌ That name is already used.", ephemeral=True)
+    db["nodes"][n["id"]]["name"] = new
+    save(db)
+    await interaction.response.send_message(f"✅ Node renamed to **{new}**.", ephemeral=True)
+
+
+tree.add_command(sys_g)
+
+
+# =====================================================
+#                  /help (interactive menu)
+# =====================================================
+def _help_pages(admin, owner, trial):
+    def page(title, desc, fields):
+        e = discord.Embed(title=title, description=desc, color=BLUE)
+        for n, val in fields:
+            e.add_field(name=n, value=val[:1024], inline=False)
+        e.set_footer(text=f"{BOT_NAME} • /help • pick a category below")
+        return e
+
+    P = {}
+    P["home"] = ("Home", "🏠", "Overview", page(
+        f"📖 {BOT_NAME} — Help",
+        "Earn invites → claim a **Linux VPS (LXC with Docker inside)** → manage it from Discord.\n"
+        "Use the menu below to browse every command.",
+        [("⚡ Quick start", "`/manage` — your control panel with buttons\n`/claim` / `/buy` — get a VPS\n`/howto` steps: `/info howto`"),
+         ("🧭 Categories", "VPS • Tools • Install • Docker • Plans & Invites • Info • Fun" + (" • Staff" if (admin or trial) else ""))]))
+    P["vps"] = ("VPS", "🖥️", "Start, stop, ports, rebuild, snapshots", page(
+        "🖥️ VPS", "Everything about your VPS.", [
+            ("Control", "`/manage` `/panel` — button panel\n`/list` `/status` `/start` `/stop` `/restart` `/regen_sshx` `/ssh_info` `/delete` `/rebuild` `/vouch`"),
+            ("Network", "`/ip` `/port_add` `/port_list` `/port_remove`"),
+            ("More (`/vps ...`)", "`info` `exec` `files` `nick` `password` `snapshot_create` `snapshot_list` `snapshot_restore` `snapshot_delete`")]))
+    P["tools"] = ("Tools", "🧰", "CPU, RAM, disk, network, logs...", page(
+        "🧰 System tools — `/tool ...`", "Run inside your VPS (it must be running).", [
+            ("Info", "`cpu` `ram` `disk` `uptime` `os` `network` `listening` `processes` `services` `failed` `logs`"),
+            ("Tests", "`speedtest` `ping` `dns`"),
+            ("Maintenance", "`update` `cleanup`")]))
+    P["install"] = ("Install", "📦", "One-click software installers", page(
+        "📦 Installers — `/install ...`", "Installs inside your VPS with apt.", [
+            ("Available", "`docker` `nodejs` `python` `java` `nginx` `mariadb` `redis` `golang` `tmux`")]))
+    P["docker"] = ("Docker", "🐳", "Docker inside your VPS", page(
+        "🐳 Docker — `/docker ...`", "Every LXC VPS comes with Docker.", [
+            ("Commands", "`status` `ps` `images` `cleanup` `restart`\n`/install docker` repairs Docker")]))
+    P["plans"] = ("Plans & Invites", "💎", "Invites, plans, renew, upgrade", page(
+        "💎 Plans & Invites", "", [
+            ("Invites", "`/invites` `/i` `/plans` `/leaderboard`"),
+            ("Get / keep", f"`/claim` `/buy` — claiming resets invites to 0\n`/renew` — +{RENEW_DAYS} days for {RENEW_COST} invites\n`/upgrade` — pay only the difference")]))
+    P["info"] = ("Info", "ℹ️", "Bot and server info", page(
+        "ℹ️ Info — `/info ...`", "", [
+            ("Commands", "`ping` `about` `stats` `serverinfo` `userinfo` `avatar` `membercount` `time` `botinvite` `rules` `faq` `howto` `nodes`\n`/botinfo`")]))
+    P["fun"] = ("Fun", "🎮", "Games and utilities", page(
+        "🎮 Fun — `/fun ...`", "", [
+            ("Games", "`coinflip` `dice` `eightball` `choose` `rps` `random` `joke` `quote` `fact` `poll`"),
+            ("Utilities", "`password` `uuid` `hash` `base64` `calc` `remind` `reverse`")]))
+    if trial and not admin:
+        P["trial"] = ("Trial Staff", "🧪", "What you can do", page("🧪 Trial Staff", "", [("Allowed", TRIAL_CAN), ("Not allowed", TRIAL_CANNOT)]))
+    if admin:
+        P["admin"] = ("Admin", "🛠️", "Admin commands", page("🛠️ Admin", "", [
+            ("VPS", "`/admin_deploy` `/admin_start` `/admin_stop` `/admin_regen_sshx` `/admin_delete` `/admin_list` `/extend`"),
+            ("Invites", "`/add_invites` `/remove_invites`"),
+            ("Nodes & plans", "`/add_node` `/node_connect` `/edit_node` `/remove_node` `/nodes` `/ptero` `/edit_tier` `/add_plan` `/remove_plan`"),
+            ("Staff", "`/add_trial_staff` `/remove_trial_staff` `/list_trial_staff`"),
+            ("`/sys ...`", "`broadcast` `announce` `vps_search` `vps_info` `user_vps` `transfer` `block` `unblock` `blocked` "
+                           "`maintenance` `node_stats` `lxc_list` `lxc_setup` `lxc_detect` `errors` `sweep` `db_backup` `rename_node`")]))
+    if owner:
+        P["owner"] = ("Owner", "👑", "Owner commands", page("👑 Owner", "", [
+            ("Commands", "`/add_admin` `/remove_admin` `/list_admins` `/promote_staff` `/owner_stats` `/delete_user_vps` `/stop_all` `/reset_invites`\n"
+                         "`/sys lxc_setup` `/sys db_backup`")]))
+    return P
+
+
+class HelpSelect(discord.ui.Select):
+    def __init__(self, pages, owner_id):
+        self.pages, self.owner_id = pages, owner_id
+        opts = [discord.SelectOption(label=lbl, value=k, emoji=emo, description=desc[:100]) for k, (lbl, emo, desc, _e) in pages.items()]
+        super().__init__(placeholder="📚 Choose a help category", options=opts[:25])
+
+    async def callback(self, interaction: discord.Interaction):
+        if interaction.user.id != self.owner_id:
+            return await interaction.response.send_message("Run `/help` yourself to browse.", ephemeral=True)
+        await interaction.response.edit_message(embed=self.pages[self.values[0]][3], view=self.view)
+
+
+class HelpView(discord.ui.View):
+    def __init__(self, pages, owner_id):
+        super().__init__(timeout=300)
+        self.add_item(HelpSelect(pages, owner_id))
+
+
+@tree.command(name="help", description="Interactive help menu with every command")
+async def help_cmd(interaction: discord.Interaction):
+    pages = _help_pages(is_admin(interaction), is_owner(interaction), is_trial_staff(interaction))
+    await interaction.response.send_message(embed=pages["home"][3], view=HelpView(pages, interaction.user.id), ephemeral=True)
 
 
 @tree.error
 async def on_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+    if isinstance(error, _SilentCheck):
+        return
     if isinstance(error, app_commands.CheckFailure):
         msg = "❌ This command is not for you."
     else:
         err = getattr(error, "original", error)
         traceback.print_exception(type(err), err, err.__traceback__)
+        try:
+            ERRORS.append(f"{time.strftime('%H:%M:%S')} /{getattr(interaction.command, 'qualified_name', '?')}: {type(err).__name__}: {err}"[:300])
+            del ERRORS[:-20]
+        except Exception:
+            pass
         msg = f"❌ Error: {err}"
     try:
         if interaction.response.is_done():
@@ -4832,405 +5693,14 @@ async def on_error(interaction: discord.Interaction, error: app_commands.AppComm
         pass
 
 
-# =====================================================
-#        WEB PANEL (Proxmox / HVM style) - login, VMs, port forwarding, admin
-#   .env:  PANEL_PORT=8080  PANEL_URL=http://YOUR_IP:8080  PANEL_ADMIN_PASSWORD=strong-password
-#          PANEL_ENABLED=0 turns it off.
-# =====================================================
-import hmac
-from aiohttp import web
-
-PANEL_ENABLED = os.getenv("PANEL_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off")
-PANEL_HOST = os.getenv("PANEL_HOST", "0.0.0.0")
-PANEL_PORT = int(os.getenv("PANEL_PORT", "8080") or 8080)
-PANEL_URL = os.getenv("PANEL_URL", "").strip().rstrip("/")
-PANEL_ADMIN_PASSWORD = os.getenv("PANEL_ADMIN_PASSWORD", "")
-PANEL_HTML_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "panel.html")
-_LOGIN_TOKENS = {}   # token -> (uid, expires)   (one-time)
-_SESSIONS = {}       # sid -> {"uid", "name", "admin", "exp"}
-_LOGIN_FAILS = {}    # ip -> [count, reset_time]
-_WEB_LOCKS = {}
-_PANEL_STARTED = False
-
-
-class PanelError(Exception):
-    def __init__(self, msg, status=400):
-        super().__init__(msg)
-        self.msg, self.status = msg, status
-
-
-def _panel_base():
-    if PANEL_URL:
-        return PANEL_URL
-    ip = SHARED_IPV4 or os.getenv("PUBLIC_IP", "").strip() or "SERVER_IP"
-    return f"http://{ip}:{PANEL_PORT}"
-
-
-def _uid_is_admin(uid):
-    try:
-        i = int(uid)
-    except (TypeError, ValueError):
-        return False
-    if i in OWNER_IDS or str(uid) in load()["admins"]:
-        return True
-    for g in bot.guilds:
-        m = g.get_member(i)
-        if m and m.guild_permissions.administrator:
-            return True
-    return False
-
-
-def _gc_panel():
-    now = time.time()
-    for k in [k for k, v in _LOGIN_TOKENS.items() if v[1] < now]:
-        _LOGIN_TOKENS.pop(k, None)
-    for k in [k for k, v in _SESSIONS.items() if v["exp"] < now]:
-        _SESSIONS.pop(k, None)
-    for k in [k for k, v in _LOGIN_FAILS.items() if v[1] < now]:
-        _LOGIN_FAILS.pop(k, None)
-
-
-def _csrf(request):
-    if request.method != "GET" and request.headers.get("X-Panel") != "1":
-        raise PanelError("Bad request", 403)
-
-
-def _need_user(request):
-    _csrf(request)
-    s = _SESSIONS.get(request.cookies.get("sid", ""))
-    if not s or s["exp"] < time.time():
-        raise PanelError("Login required", 401)
-    s["exp"] = time.time() + 6 * 3600
-    return s
-
-
-async def _jbody(request):
-    try:
-        b = await request.json()
-        return b if isinstance(b, dict) else {}
-    except Exception:
-        return {}
-
-
-def _get_vm(s, cid):
-    v = load()["vps"].get(cid)
-    if not v or (v.get("owner") != s["uid"] and not s["admin"]):
-        raise PanelError("VM not found", 404)
-    return v
-
-
-def _uname(uid):
-    try:
-        u = bot.get_user(int(uid))
-        return u.name if u else str(uid)
-    except (TypeError, ValueError):
-        return str(uid)
-
-
-def _kind(v):
-    return "LXC container" if v.get("backend") == "lxc" else ("Docker container" if _docker_on(v.get("node_id")) else "Local")
-
-
-async def _vm_brief(cid, v):
-    try:
-        running = await asyncio.wait_for(vm_running(cid), 12)
-    except Exception:
-        running = False
-    return {"id": cid, "name": v.get("plan", "?"), "node": v.get("node", "-"),
-            "status": "running" if running else "stopped", "owner": v.get("owner"), "owner_name": _uname(v.get("owner"))}
-
-
-async def _vm_detail(cid, v):
-    d = await _vm_brief(cid, v)
-    run = d["status"] == "running"
-    d.update({"ram": str(v.get("ram", "?")).upper(), "cpus": str(v.get("cpus", "?")),
-              "disk": str(v.get("disk", "?")).upper(), "os": v.get("os") or "default", "backend": _kind(v),
-              "ip": _port_share_ip(v), "expires_at": v.get("expires_at"), "expired": is_expired(v),
-              "vouched": bool(v.get("vouched")), "created": v.get("created"),
-              "ports": ports_of(v), "uptime": await vm_uptime(cid) if run else 0, "usage": None})
-    if run:
-        try:
-            cpu, used, total = _parse_usage(await asyncio.wait_for(vm_stats(cid), 10), v)
-            total = total or (_size_mib(v.get("ram")) if v.get("ram") else None)
-            d["usage"] = {"cpu": cpu, "mem_used": used, "mem_total": total if used is not None else None}
-        except Exception:
-            pass
-    if not _SESSION_ADMIN.get():
-        d["limit"], d["used"] = MAX_PORTS_USER, _user_port_count(load(), v.get("owner"))
-    return d
-
-
-import contextvars
-_SESSION_ADMIN = contextvars.ContextVar("panel_admin", default=False)
-
-
-@web.middleware
-async def _panel_mw(request, handler):
-    try:
-        resp = await handler(request)
-    except PanelError as ex:
-        resp = web.json_response({"error": ex.msg}, status=ex.status)
-    except web.HTTPException:
-        raise
-    except Exception:
-        traceback.print_exc()
-        resp = web.json_response({"error": "Internal error (check bot console)"}, status=500)
-    resp.headers.update({"Cache-Control": "no-store", "X-Frame-Options": "DENY",
-                         "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer"})
-    return resp
-
-
-async def web_index(request):
-    try:
-        with open(PANEL_HTML_FILE, encoding="utf-8") as f:
-            html = f.read()
-    except OSError:
-        return web.Response(text="panel.html missing next to bot.py", status=500)
-    return web.Response(text=html, content_type="text/html")
-
-
-async def web_login(request):
-    _csrf(request)
-    _gc_panel()
-    ip, now = request.remote or "?", time.time()
-    f = _LOGIN_FAILS.get(ip)
-    if f and f[0] >= 8 and f[1] > now:
-        raise PanelError("Too many attempts - wait 10 minutes.", 429)
-    b = await _jbody(request)
-    tok, pw = str(b.get("token") or "").strip(), str(b.get("password") or "")
-    uid, name, admin = None, None, False
-    if tok:
-        t = _LOGIN_TOKENS.pop(tok, None)
-        if t and t[1] > now:
-            uid = t[0]
-            name, admin = _uname(uid), _uid_is_admin(uid)
-    elif pw and PANEL_ADMIN_PASSWORD and hmac.compare_digest(pw.encode(), PANEL_ADMIN_PASSWORD.encode()):
-        uid, name, admin = "admin", "Admin", True
-    if uid is None:
-        c = _LOGIN_FAILS.setdefault(ip, [0, now + 600])
-        c[0] += 1
-        raise PanelError("Invalid or expired login. Discord me /panel se naya token lo.", 401)
-    sid = secrets.token_urlsafe(32)
-    _SESSIONS[sid] = {"uid": str(uid), "name": name, "admin": admin, "exp": now + 6 * 3600}
-    resp = web.json_response({"ok": True})
-    resp.set_cookie("sid", sid, httponly=True, samesite="Strict", max_age=6 * 3600, secure=request.secure)
-    return resp
-
-
-async def web_logout(request):
-    _csrf(request)
-    _SESSIONS.pop(request.cookies.get("sid", ""), None)
-    resp = web.json_response({"ok": True})
-    resp.del_cookie("sid")
-    return resp
-
-
-async def web_me(request):
-    s = _need_user(request)
-    return web.json_response({"uid": s["uid"], "name": s["name"], "admin": s["admin"], "bot": BOT_NAME})
-
-
-async def web_vms(request):
-    s = _need_user(request)
-    items = [(c, v) for c, v in load()["vps"].items() if s["admin"] or v.get("owner") == s["uid"]]
-    sem = asyncio.Semaphore(6)
-
-    async def one(c, v):
-        async with sem:
-            return await _vm_brief(c, v)
-    return web.json_response({"vms": await asyncio.gather(*[one(c, v) for c, v in items])})
-
-
-async def web_vm(request):
-    s = _need_user(request)
-    cid = request.match_info["cid"]
-    v = _get_vm(s, cid)
-    _SESSION_ADMIN.set(s["admin"])
-    return web.json_response(await _vm_detail(cid, v))
-
-
-async def web_admin(request):
-    s = _need_user(request)
-    if not s["admin"]:
-        raise PanelError("Admins only", 403)
-    db = load()
-    nodes = []
-    for n in sorted_nodes(db):
-        lab = node_label(n)
-        cnt = sum(1 for v in db["vps"].values() if v.get("node_id") == n.get("id") or v.get("node") == lab)
-        p = n.get("plan") or {}
-        nodes.append({"name": lab, "type": n.get("type", "local"), "vms": cnt,
-                      "specs": f"{p.get('ram', '?')} RAM / {p.get('cpus', '?')} CPU / {p.get('disk', '?')} disk"})
-    return web.json_response({"nodes": nodes, "users": len({v.get("owner") for v in db["vps"].values()})})
-
-
-async def web_action(request):
-    s = _need_user(request)
-    cid = request.match_info["cid"]
-    v = _get_vm(s, cid)
-    act = str((await _jbody(request)).get("action") or "")
-    lock = _WEB_LOCKS.setdefault(cid, asyncio.Lock())
-    if lock.locked():
-        raise PanelError("Another action is already running on this VM.", 409)
-    async with lock:
-        if act in ("start", "restart", "console"):
-            if is_expired(v):
-                raise PanelError("This VM has expired. Use /renew on Discord.", 403)
-            if REQUIRE_VOUCH and not v.get("vouched"):
-                raise PanelError(f"First run /vouch {cid} on Discord.", 403)
-        if act == "start":
-            await vm_start(cid)
-        elif act == "stop":
-            await vm_stop(cid)
-        elif act == "restart":
-            await vm_restart(cid)
-        elif act == "console":
-            link = await get_sshx_link(cid)
-            if not link:
-                raise PanelError("sshx link not found, try again in a minute.", 502)
-            return web.json_response({"ok": True, "link": link})
-        elif act == "delete":
-            await vm_rm(cid)
-            db = load()
-            db["vps"].pop(cid, None)
-            save(db)
-        else:
-            raise PanelError("Unknown action", 400)
-    return web.json_response({"ok": True})
-
-
-async def web_port_add(request):
-    s = _need_user(request)
-    cid = request.match_info["cid"]
-    _get_vm(s, cid)
-    b = await _jbody(request)
-    try:
-        port = int(b.get("port"))
-        host_port = int(b["host_port"]) if b.get("host_port") else None
-    except (TypeError, ValueError):
-        raise PanelError("Invalid port number.")
-    proto = str(b.get("proto") or "tcp").lower()
-    if proto not in ("tcp", "udp", "both"):
-        raise PanelError("Protocol must be tcp, udp or both.")
-    label = str(b.get("label") or "").strip()[:60]
-    if not 1 <= port <= 65535 or (host_port is not None and not 1 <= host_port <= 65535):
-        raise PanelError("Port must be between 1 and 65535.")
-    lock = _WEB_LOCKS.setdefault(cid, asyncio.Lock())
-    if lock.locked():
-        raise PanelError("Another action is already running on this VM.", 409)
-    async with lock:
-        db = load()
-        rec = db["vps"].get(cid) or {}
-        mine = ports_of(rec)
-        if not s["admin"] and _user_port_count(db, s["uid"]) + 1 > MAX_PORTS_USER:
-            raise PanelError(f"Port limit reached ({MAX_PORTS_USER}). Ask an admin for more.", 403)
-        if len(mine) >= 20:
-            raise PanelError("Max 20 ports per VM.")
-        if any(p["container"] == port and p["proto"] == proto for p in mine):
-            raise PanelError(f"Port {port}/{proto} is already forwarded.")
-        nid = rec.get("node_id")
-        if not (_docker_on(nid) or rec.get("backend") == "lxc"):
-            raise PanelError("Port forwarding needs Docker/LXC mode.")
-        if host_port:
-            if host_port in await _pf_used_ports(nid):
-                raise PanelError(f"Public port {host_port} is already in use on this node.")
-            chosen = host_port
-        else:
-            chosen = await _alloc_host_port(nid)
-            if not chosen:
-                raise PanelError(f"No free public port in range {PORT_MIN}-{PORT_MAX}.")
-        mine.append({"host": chosen, "container": port, "proto": proto, "label": label})
-        rec["ports"] = mine
-        db["vps"][cid] = rec
-        save(db)
-        ok, warn = await _pf_rebuild(nid)
-        if not ok:
-            rec["ports"] = [p for p in mine if p["host"] != chosen]
-            save(db)
-            raise PanelError(f"Could not apply iptables rule: {str(warn)[:300]}", 500)
-    return web.json_response({"ok": True, "host": chosen})
-
-
-async def web_port_remove(request):
-    s = _need_user(request)
-    cid = request.match_info["cid"]
-    _get_vm(s, cid)
-    try:
-        host = int((await _jbody(request)).get("host"))
-    except (TypeError, ValueError):
-        raise PanelError("Invalid port.")
-    lock = _WEB_LOCKS.setdefault(cid, asyncio.Lock())
-    async with lock:
-        db = load()
-        rec = db["vps"].get(cid) or {}
-        ps = ports_of(rec)
-        keep = [p for p in ps if p["host"] != host]
-        if len(keep) == len(ps):
-            raise PanelError("That port is not forwarded.", 404)
-        rec["ports"] = keep
-        db["vps"][cid] = rec
-        save(db)
-        ok, warn = await _pf_rebuild(rec.get("node_id"))
-        if not ok:
-            rec["ports"] = ps
-            save(db)
-            raise PanelError(f"Could not remove rule: {str(warn)[:300]}", 500)
-    return web.json_response({"ok": True})
-
-
-async def _start_webpanel_async():
-    app = web.Application(middlewares=[_panel_mw], client_max_size=64 * 1024)
-    app.add_routes([
-        web.get("/", web_index),
-        web.post("/api/login", web_login), web.post("/api/logout", web_logout),
-        web.get("/api/me", web_me), web.get("/api/vms", web_vms), web.get("/api/admin", web_admin),
-        web.get("/api/vm/{cid}", web_vm), web.post("/api/vm/{cid}/action", web_action),
-        web.post("/api/vm/{cid}/port", web_port_add), web.post("/api/vm/{cid}/port_remove", web_port_remove),
-    ])
-    runner = web.AppRunner(app)
-    await runner.setup()
-    await web.TCPSite(runner, PANEL_HOST, PANEL_PORT).start()
-    print(f"🌐 Web panel running: {_panel_base()}  (users: /panel on Discord"
-          f"{', admin password ON' if PANEL_ADMIN_PASSWORD else ''})")
-
-
-def _start_webpanel():
-    global _PANEL_STARTED
-    if _PANEL_STARTED or not PANEL_ENABLED:
-        return
-    _PANEL_STARTED = True
-
-    async def _go():
-        try:
-            await _start_webpanel_async()
-        except Exception as ex:
-            print(f"⚠️ Web panel failed to start: {ex}")
-    _bg(_go())
-
-
-@tree.command(name="panel", description="Get a one-time login link for the web control panel")
-async def panel_cmd(interaction: discord.Interaction):
-    if not PANEL_ENABLED:
-        return await interaction.response.send_message("❌ Web panel is disabled.", ephemeral=True)
-    _gc_panel()
-    tok = secrets.token_urlsafe(24)
-    _LOGIN_TOKENS[tok] = (str(interaction.user.id), time.time() + 600)
-    e = discord.Embed(title="🖥️ Virtual Environment - Web Panel", color=0xE57000,
-                      description=f"**[Open panel & login]({_panel_base()}/?t={tok})**\n"
-                                  f"Ya panel kholke ye token paste karo:\n||`{tok}`||\n\n"
-                                  "⏳ Link 10 minute me expire hoga aur sirf ek baar chalega. Kisi ko share mat karo.")
-    e.set_footer(text=f"{BOT_NAME} • Web Panel" + (" • Admin access" if _uid_is_admin(interaction.user.id) else ""))
-    await interaction.response.send_message(embed=e, ephemeral=True)
-
-
 if not TOKEN or TOKEN == "YOUR_BOT_TOKEN":
     sys.exit("❌ DISCORD_TOKEN is not set. Create a '.env' file in the bot folder: DISCORD_TOKEN=your_token")
 if not OWNER_IDS:
     print("⚠️ OWNER_IDS is empty - the Discord app owner will be treated as owner automatically.")
-if USE_LXC:
-    print("📦 LXC (LXD) backend ON - new VPS are LXC containers with Docker support inside.")
-if USE_DOCKER:
-    print("🐳 Backend: Docker")
+if LXC_LOCAL_BIN:
+    print(f"🧱 Backend: LXC ({LXC_LOCAL_BIN}) - every new VPS on this machine is an LXC system container with Docker inside")
+elif USE_DOCKER:
+    print("🐳 Backend: Docker (LXC not found - run setup-lxc.sh to get LXC VPS)")
 else:
     print("🖥️ Backend: LOCAL (Docker not found). Each VPS is a separate folder + sshx session, no isolation or limits.")
 

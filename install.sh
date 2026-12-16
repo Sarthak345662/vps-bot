@@ -2,7 +2,7 @@
 # ==============================================================================
 #  Sarthak34 VPS DEPLOY BOT  -  standalone installer / updater
 #
-#  Install:   bash <(curl -fsSL https://raw.githubusercontent.com/Sarthak34/VPS-Deploy-Bot/main/install.sh)
+#  Install:   bash <(curl -fsSL https://raw.githubusercontent.com/Sarthak345662/vps-bot/main/install.sh)
 #  Afterwards use the helper:  sarthak-vps-bot [install|update|restart|logs|status|uninstall]
 #
 #  bot.py and setup-lxc.sh are embedded below, so this one file is all you need.
@@ -14,7 +14,7 @@ set -Eeuo pipefail
 INSTALL_DIR="${INSTALL_DIR:-/opt/sarthak-vps-bot}"
 SERVICE="${SERVICE:-sarthak-vps-bot}"
 SELF_CMD="/usr/local/bin/sarthak-vps-bot"
-SCRIPT_URL="${SCRIPT_URL:-https://raw.githubusercontent.com/Sarthak34/VPS-Deploy-Bot/main/install.sh}"
+SCRIPT_URL="${SCRIPT_URL:-https://raw.githubusercontent.com/Sarthak345662/vps-bot/main/install.sh}"
 TTY="${INSTALL_TTY:-/dev/tty}"
 ASSUME_YES=0
 

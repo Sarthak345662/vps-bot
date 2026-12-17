@@ -137,3 +137,21 @@ sarthak-vps-bot logs
 | `.gitignore` | Keeps `.env` and the database out of GitHub |
 
 > **Never commit your `.env` or `vps_db.json`.** They contain your token and member data (already in `.gitignore`).
+
+---
+
+## v9 - what's new
+
+- **Animated emoji everywhere** - every emoji in embeds, messages, buttons and menus is now an *animated custom emoji*
+  (not a GIF attachment). `make_emojis.py` draws 95 of them, and the bot uploads them by itself to your bot application
+  on first start (about a minute). Until then normal emoji are shown. Nothing to configure.
+- **Professional VPS panel** (`/manage`) - opening animation, sectioned layout (Allocated Resources / Expiration / Live
+  Usage / Controls), colour-coded segmented usage bars (green / yellow / red), days-left counter, live auto-refresh.
+- **Fully automatic installer** - `install.sh` installs everything itself (apt packages, Python venv, Docker, Incus/LXC,
+  emoji pack, systemd service, firewall) with an animated terminal UI. You only enter the bot token and your IDs.
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/Sarthak345662/vps-bot/main/install.sh)
+```
+
+Needs `discord.py >= 2.5` (Application Emojis). `sarthak-vps-bot update` upgrades everything.

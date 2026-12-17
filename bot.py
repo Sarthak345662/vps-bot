@@ -116,9 +116,218 @@ class BotEmbed(_OrigEmbed):
                 self.set_thumbnail(url=url)
             except Exception:
                 pass
+        if self.timestamp is None:
+            self.timestamp = discord.utils.utcnow()
+        if not (self.footer and self.footer.text):
+            self.set_footer(text=f"{BOT_NAME} • VPS Manager")
+
+    def add_field(self, *, name, value, inline=True):
+        if str(name).strip("\u200b ") and not str(name).startswith("▸"):
+            name = f"▸ {name}"[:256]
+        return super().add_field(name=name, value=value, inline=inline)
+
+    def set_footer(self, *, text=None, icon_url=None):
+        return super().set_footer(text=text, icon_url=icon_url or BOT_AVATAR["url"] or BOT_IMAGE_URL or None)
 
 
 discord.Embed = BotEmbed
+
+
+# =====================================================================================
+#   ANIMATED EMOJI ENGINE
+#   Every unicode emoji the bot sends (embeds, messages, buttons, menus) is swapped for an
+#   ANIMATED custom emoji. The emoji are drawn by make_emojis.py and uploaded automatically
+#   as Application Emojis of this bot on first start - nothing to do by hand.
+#   Until the upload finishes (or if it fails) the normal unicode emoji are shown.
+# =====================================================================================
+_EMO = {"ready": False, "map": {}, "names": {}, "rx": None}
+_EMO_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "emoji_pack")
+_EMO_CODE_RX = re.compile(r"(```.*?```|`[^`\n]*`)", re.S)
+_EMO_KEYCAP_RX = re.compile(r"([1-9])\uFE0F?\u20E3")
+_EMO_ID_RX = re.compile(r"<a?:(\w+):(\d+)>")
+
+
+def _emo_compile():
+    keys = sorted((k.replace("\uFE0F", "") for k in _EMO["map"]), key=len, reverse=True)
+    _EMO["rx"] = re.compile("(" + "|".join(re.escape(k) for k in keys) + ")\uFE0F?") if keys else None
+
+
+def emo(text):
+    """unicode emoji -> animated emoji (code blocks / inline code are left alone)."""
+    if not _EMO["ready"] or not text or not isinstance(text, str):
+        return text
+    rx, m, names = _EMO["rx"], _EMO["map"], _EMO["names"]
+
+    def conv(seg):
+        seg = _EMO_KEYCAP_RX.sub(lambda x: names.get(f"zx_num{x.group(1)}", x.group(0)), seg)
+        return rx.sub(lambda x: m.get(x.group(1), x.group(0)), seg) if rx else seg
+
+    parts = _EMO_CODE_RX.split(text)
+    return "".join(p if i % 2 else conv(p) for i, p in enumerate(parts))
+
+
+def emo_name(icon, fallback=""):
+    return _EMO["names"].get(f"zx_{icon}", fallback)
+
+
+def _emo_fit(text, limit):
+    new = emo(text)
+    return new if len(new) <= limit else text
+
+
+def _emo_lead(label):
+    """('🗑️ Reinstall') -> (custom-emoji-dict, 'Reinstall') when the label starts with a known emoji."""
+    if not label or not _EMO["rx"]:
+        return None, label
+    m = _EMO["rx"].match(label)
+    if m and m.group(1) in _EMO["map"]:
+        d = _EMO_ID_RX.match(_EMO["map"][m.group(1)])
+        if d:
+            return {"name": d.group(1), "id": d.group(2), "animated": True}, label[m.end():].lstrip()
+    return None, label
+
+
+def _emo_button_emoji(em):
+    if not isinstance(em, dict) or em.get("id") or not em.get("name"):
+        return em
+    c = _EMO["map"].get(em["name"]) or _EMO["map"].get(em["name"].replace("\uFE0F", ""))
+    d = _EMO_ID_RX.match(c) if c else None
+    return {"name": d.group(1), "id": d.group(2), "animated": True} if d else em
+
+
+def _emo_component(c):
+    t = c.get("type")
+    if t == 1:
+        for x in c.get("components") or []:
+            _emo_component(x)
+    elif t == 2:                                   # button
+        if c.get("emoji"):
+            c["emoji"] = _emo_button_emoji(c["emoji"])
+        elif c.get("label"):
+            em, lab = _emo_lead(c["label"])
+            if em and lab:
+                c["emoji"], c["label"] = em, lab
+    elif t == 3:                                   # select menu options
+        for o in c.get("options") or []:
+            if o.get("emoji"):
+                o["emoji"] = _emo_button_emoji(o["emoji"])
+            elif o.get("label"):
+                em, lab = _emo_lead(o["label"])
+                if em and lab:
+                    o["emoji"], o["label"] = em, lab
+
+
+def _emo_embed(e):
+    import copy
+    snap = copy.deepcopy(e)
+    if e.get("title"):
+        e["title"] = _emo_fit(e["title"], 256)
+    if e.get("description"):
+        e["description"] = _emo_fit(e["description"], 4096)
+    for f in e.get("fields") or []:
+        f["name"] = _emo_fit(f.get("name", ""), 256)
+        f["value"] = _emo_fit(f.get("value", ""), 1024)
+    total = len(e.get("title", "")) + len(e.get("description", "")) \
+        + sum(len(f.get("name", "")) + len(f.get("value", "")) for f in e.get("fields") or []) \
+        + len((e.get("footer") or {}).get("text", "")) + len((e.get("author") or {}).get("name", ""))
+    if total > 5900:                               # Discord's 6000-char embed cap - keep the plain version
+        e.clear()
+        e.update(snap)
+
+
+def _emo_message(p):
+    if p.get("type") == 9:                         # modal
+        return
+    if isinstance(p.get("data"), dict):            # interaction callback wrapper
+        _emo_message(p["data"])
+    if isinstance(p.get("content"), str):
+        p["content"] = _emo_fit(p["content"], 2000)
+    for e in p.get("embeds") or []:
+        if isinstance(e, dict):
+            _emo_embed(e)
+    for row in p.get("components") or []:
+        if isinstance(row, dict):
+            _emo_component(row)
+
+
+def _emo_payload(p, path):
+    if _EMO["ready"] and isinstance(p, dict) and any(x in path for x in ("/messages", "/callback", "/webhooks")):
+        _emo_message(p)
+
+
+def _emo_install_hooks():
+    from discord.http import HTTPClient
+    from discord.webhook.async_ import AsyncWebhookAdapter
+    o_http, o_hook = HTTPClient.request, AsyncWebhookAdapter.request
+
+    async def http_request(self, route, *, files=None, form=None, **kw):
+        try:
+            path = getattr(route, "path", "") or ""
+            if isinstance(kw.get("json"), dict):
+                _emo_payload(kw["json"], path)
+            for part in form or []:
+                if part.get("name") == "payload_json" and isinstance(part.get("value"), str):
+                    d = json.loads(part["value"])
+                    _emo_payload(d, path)
+                    part["value"] = json.dumps(d)
+        except Exception as ex:
+            print("emoji hook:", ex)
+        return await o_http(self, route, files=files, form=form, **kw)
+
+    async def hook_request(self, route, session, **kw):
+        try:
+            path = getattr(route, "path", "") or ""
+            _emo_payload(kw.get("payload"), path)
+            for part in kw.get("multipart") or []:
+                if part.get("name") == "payload_json" and isinstance(part.get("value"), str):
+                    d = json.loads(part["value"])
+                    _emo_payload(d, path)
+                    part["value"] = json.dumps(d)
+        except Exception as ex:
+            print("emoji hook:", ex)
+        return await o_hook(self, route, session, **kw)
+
+    HTTPClient.request = http_request
+    AsyncWebhookAdapter.request = hook_request
+
+
+try:
+    _emo_install_hooks()
+except Exception as _ex:
+    print("animated emoji hooks not installed:", _ex)
+
+
+async def emoji_sync():
+    """Create the emoji pack if needed, upload missing emoji to the bot application, switch emoji on."""
+    try:
+        mf = os.path.join(_EMO_DIR, "manifest.json")
+        if not os.path.exists(mf):
+            import importlib
+            mod = importlib.import_module("make_emojis")
+            await asyncio.to_thread(mod.build, _EMO_DIR)
+        with open(mf, encoding="utf-8") as f:
+            man = json.load(f)
+        have = {e.name: e for e in await bot.fetch_application_emojis()}
+        new = 0
+        for name, fn in man["files"].items():
+            if name in have:
+                continue
+            try:
+                with open(os.path.join(_EMO_DIR, fn), "rb") as f:
+                    have[name] = await bot.create_application_emoji(name=name, image=f.read())
+                new += 1
+                await asyncio.sleep(0.4)
+            except Exception as ex:
+                print(f"emoji upload failed ({name}): {ex}")
+                if "30018" in str(ex) or "maximum" in str(ex).lower():
+                    break
+        _EMO["names"] = {n: str(e) for n, e in have.items() if n.startswith("zx_")}
+        _EMO["map"] = {u: _EMO["names"][n] for u, n in man["map"].items() if n in _EMO["names"]}
+        _emo_compile()
+        _EMO["ready"] = bool(_EMO["map"])
+        print(f"✨ animated emoji ready: {len(_EMO['names'])} loaded ({new} new uploaded)")
+    except Exception as ex:
+        print("animated emoji disabled (unicode emoji are used instead):", ex)
 
 
 class VpsBot(discord.Client):
@@ -2471,6 +2680,7 @@ async def on_ready():
         BOT_AVATAR["url"] = BOT_IMAGE_URL or str(bot.user.display_avatar.url)
     except Exception:
         pass
+    _bg(emoji_sync())
     _bg(_lxc_redetect_all())
     await _refresh_presence(force=True)
     _start_presence_loop()
@@ -4877,54 +5087,106 @@ _MANAGE_TOOLS = ["tool.cpu", "tool.ram", "tool.disk", "tool.network", "tool.proc
                  "tool.cleanup", "install.docker", "install.nodejs", "install.python", "install.java"]
 
 
-async def _manage_embed(cid, v):
+_USAGE_SH = r"""
+c(){ awk '/^cpu /{t=0; for(i=2;i<=9;i++) t+=$i; print t, $5+$6}' /proc/stat; }
+read t1 i1 < <(c); sleep 1; read t2 i2 < <(c)
+awk -v t=$((t2-t1)) -v i=$((i2-i1)) 'BEGIN{printf "CPU %.1f\n", t>0?(t-i)*100/t:0}'
+free -m | awk '/^Mem:/{print "MEM", $3, $2}'
+df -h / | tail -1 | awk '{print "DISK", $(NF-3), $(NF-4), $(NF-1)}'
+"""
+
+
+def _meter(pct):
+    """10-segment coloured progress bar (green < 60%, yellow < 85%, red above)."""
+    pct = max(0.0, min(100.0, float(pct)))
+    n = int(round(pct / 10))
+    kind = "g" if pct < 60 else ("y" if pct < 85 else "r")
+    full, empty = _EMO["names"].get(f"zx_bar_full_{kind}"), _EMO["names"].get("zx_bar_empty")
+    if _EMO["ready"] and full and empty:
+        return f"{full * n}{empty * (10 - n)} `{pct:>3.0f}%`"
+    n = int(round(pct / 100 * 12))
+    return f"{'█' * n}{'░' * (12 - n)} `{pct:.0f}%`"
+
+
+async def _live_usage(cid, v):
+    rc, out = await vps_exec(cid, _USAGE_SH, 30)
+    d = {p[0]: p[1:] for p in (l.split() for l in out.splitlines()) if p}
+    try:
+        cpu = float(d["CPU"][0])
+        if v.get("engine") != "lxc":   # /proc/stat in Docker shows the HOST cpu
+            rc, o = await dsh(v.get("node_id"), "docker", "stats", "--no-stream", "--format", "{{.CPUPerc}}", cid)
+            cpu = float(o.strip().rstrip("%")) / max(float(v.get("cpus") or 1), 0.01)
+        used, total = int(d["MEM"][0]), int(d["MEM"][1])
+        mp = used * 100 / total if total else 0
+        du, dt, dp = d["DISK"][:3]
+        return (f"🟦 **CPU Usage** ┃ `{cpu:.1f}%`\n{_meter(cpu)}\n"
+                f"🟪 **Memory** ┃ `{used} / {total} MB`\n{_meter(mp)}\n"
+                f"💿 **Disk** ┃ `{du} / {dt}`\n{_meter(float(dp.rstrip('%')))}")
+    except (KeyError, IndexError, ValueError):
+        return "Usage abhi available nahi hai."
+
+
+_BOOT_STEPS = ("Connecting to node...", "Reading container state...", "Loading live usage...")
+
+
+def _boot_embed(step):
+    """Little loading animation shown while the panel opens."""
+    e = discord.Embed(title="⏳ Opening VPS panel", color=BLUE,
+                      description=f"**{_BOOT_STEPS[min(step, 3) - 1]}**\n{_meter(step * 100 / 3)}")
+    return e
+
+
+async def _manage_embed(cid, v, live=True):
     running = await vm_running(cid)
-    e = discord.Embed(title=f"🎛️ Manage • {v.get('nick') or cid}", color=GREEN if running else RED,
-                      description=f"{'🟢 **Online**' if running else '🔴 **Offline**'} • `{cid}`")
-    e.add_field(name="🧩 Plan", value=v.get("plan", "-"))
-    e.add_field(name="🧱 Engine", value=_engine_name(v))
-    e.add_field(name="🌐 Node", value=f"`{v.get('node', '-')}`")
-    if res_str(v):
-        e.add_field(name="💾 Resources", value=res_str(v), inline=False)
+    mine = [c for c, x in load()["vps"].items() if x["owner"] == v["owner"]]
+    num = mine.index(cid) + 1 if cid in mine else 1
+    up = fmt_uptime(await vm_uptime(cid)) if running else "-"
+    os_name = OS_CHOICES.get(v.get("os") or DEFAULT_OS, ("?",))[0]
+    ram = _nice_size(v["ram"]) if v.get("ram") else "-"
+    disk = _nice_size(v["disk"]) if v.get("disk") else "-"
+    exp = int(v.get("expires_at") or 0)
+    now = int(time.time())
+    days = max(0, (exp - now + 86399) // 86400) if exp else None
+    expired = is_expired(v)
+    bar = "━" * 24
+    lines = [
+        f"{'🟢 **ONLINE**' if running else '🔴 **OFFLINE**'} ┃ `{cid}` ┃ 🌐 Node **{v.get('node', 'Local')}**",
+        bar, "",
+        "**▸ 📋 Allocated Resources**",
+        f"> 🧠 **RAM** `{ram}` ┃ ⚙️ **CPU** `{v.get('cpus', '-')} vCPU` ┃ 💾 **Disk** `{disk}`",
+        f"> 🐧 **OS** `{os_name}` ┃ 🧱 **Engine** `{_engine_name(v)}`",
+        f"> 🌐 **IP** `{_port_share_ip(v)}` ┃ ⏱️ **Uptime** `{up}`", "",
+        "**▸ ⏳ Expiration**",
+        f"> {'⛔ **EXPIRED**' if expired else '✅ **ACTIVE**'} ┃ " +
+        (f"Expires <t:{exp}:f> (<t:{exp}:R>) ┃ **{days}** days left" if exp else "Never expires"), ""]
     if running:
-        e.add_field(name="⏱️ Uptime", value=fmt_uptime(await vm_uptime(cid)))
-    e.add_field(name="⏳ Expiry", value=expiry_text(v))
-    e.add_field(name="🌐 Shared IPv4", value=f"`{_port_share_ip(v)}`")
-    ps = ports_of(v)
-    if ps:
-        e.add_field(name=f"🔌 Ports ({len(ps)})", value=ports_text(v)[:1000], inline=False)
-    e.set_footer(text=f"{BOT_NAME} • /manage • buttons work only for you")
+        lines += [f"**▸ 📊 Live Usage** {'🟢 `LIVE` auto-refresh 6s' if live else '⏸️ Paused - press Refresh'}",
+                  await _live_usage(cid, v), ""]
+    lines += ["**▸ 🎮 Controls**", "Use the buttons below to manage your VPS."]
+    e = discord.Embed(title=f"⭐ VPS Management ┃ {v.get('nick') or f'VPS {num}'}",
+                      description="\n".join(lines)[:4096], color=GREEN if running else RED)
+    e.set_footer(text=f"{BOT_NAME} • VPS Manager • updated {time.strftime('%H:%M:%S')}")
     return e
 
 
 class ToolSelect(discord.ui.Select):
-    def __init__(self, mv):
+    def __init__(self, mv, vps_ids):
         self.mv = mv
         opts = [discord.SelectOption(label=TOOLS[k][0][:100], value=k, description=TOOLS[k][1][:100]) for k in _MANAGE_TOOLS]
-        super().__init__(placeholder="🧰 Run a tool inside your VPS", options=opts, row=2)
+        if len(vps_ids) > 1:
+            db = load()
+            opts += [discord.SelectOption(label=f"🔀 Switch: {db['vps'][c].get('nick') or c}"[:100], value=f"vps:{c}")
+                     for c in vps_ids if c in db["vps"]]
+        super().__init__(placeholder="🧰 Tools / Switch VPS", options=opts[:25], row=4)
 
     async def callback(self, interaction: discord.Interaction):
         if await self.mv._guard(interaction) is None:
             return
-        await run_tool(interaction, self.mv.cid, self.values[0])
-
-
-class VpsSelect(discord.ui.Select):
-    def __init__(self, mv, vps_ids):
-        self.mv = mv
-        db = load()
-        opts = [discord.SelectOption(label=(db["vps"][c].get("nick") or c)[:100], value=c, description=db["vps"][c].get("plan", "")[:100])
-                for c in vps_ids[:25] if c in db["vps"]]
-        super().__init__(placeholder="Switch VPS", options=opts, row=3)
-
-    async def callback(self, interaction: discord.Interaction):
-        if interaction.user.id != self.mv.owner_id:
-            return await interaction.response.send_message("❌ This panel is not yours.", ephemeral=True)
-        self.mv.cid = self.values[0]
-        await interaction.response.defer()
-        v = load()["vps"].get(self.mv.cid)
-        if v:
-            await interaction.edit_original_response(embed=await _manage_embed(self.mv.cid, v), view=self.mv)
+        val = self.values[0]
+        if val.startswith("vps:"):
+            self.mv.cid = val[4:]
+            return await self.mv.redraw(interaction)
+        await run_tool(interaction, self.mv.cid, val)
 
 
 class ConfirmDelete(discord.ui.View):
@@ -4948,13 +5210,53 @@ class ConfirmDelete(discord.ui.View):
         await interaction.response.edit_message(content="✅ Cancelled - your VPS is safe.", embed=None, view=None)
 
 
+class AskModal(discord.ui.Modal):
+    """One text box; runs `action(interaction, value)` on submit."""
+
+    def __init__(self, title, label, action, placeholder="", max_length=200):
+        super().__init__(title=title[:45])
+        self.action = action
+        self.box = discord.ui.TextInput(label=label[:45], placeholder=placeholder[:100], max_length=max_length)
+        self.add_item(self.box)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await self.action(interaction, self.box.value.strip())
+
+
+def _port_of(text):
+    return int(text) if text.isdigit() and 1 <= int(text) <= 65535 else None
+
+
+async def _tunnel(interaction, cid, kind, text):
+    port = _port_of(text)
+    if port is None:
+        return await interaction.response.send_message("❌ Port 1-65535 hona chahiye.", ephemeral=True)
+    if await _need_vps(interaction, cid) is None:
+        return
+    log = f"/tmp/{kind}-{port}.log"
+    if kind == "cloudflared":
+        setup = ("command -v cloudflared >/dev/null || { a=$(dpkg --print-architecture); curl -fsSL -o /usr/local/bin/cloudflared "
+                 "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$a && chmod +x /usr/local/bin/cloudflared; }")
+        run = f"cloudflared tunnel --no-autoupdate --url http://localhost:{port}"
+        pat = r"https://[\w-]+\.trycloudflare\.com"
+    else:
+        setup = "command -v ssh >/dev/null || { apt-get update -qq && apt-get install -y -qq openssh-client; }"
+        run = f"ssh -T -p 443 -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -R0:localhost:{port} a.pinggy.io"
+        pat = r"https://[\w.-]+pinggy[\w.-]*\.(?:link|online)"
+    script = (f"{setup}\npkill -f 'localhost:{port}' ; rm -f {log}\n"
+              f"nohup {run} > {log} 2>&1 < /dev/null &\nsleep 12; cat {log}")
+    rc, out = await vps_exec(cid, script, 150)
+    m = re.search(pat, out)
+    msg = (f"🌍 **{kind.title()}** tunnel (port {port}): {m.group(0)}\n⚠️ Ye link public hai, jise milega wo khol sakta hai."
+           if m else f"❌ Tunnel link nahi mila:\n{_codeblock(out, 800)}")
+    await interaction.followup.send(msg, ephemeral=True)
+
+
 class ManageView(discord.ui.View):
     def __init__(self, owner_id, cid, vps_ids):
         super().__init__(timeout=900)
-        self.owner_id, self.cid, self.message = owner_id, cid, None
-        self.add_item(ToolSelect(self))
-        if len(vps_ids) > 1:
-            self.add_item(VpsSelect(self, vps_ids))
+        self.owner_id, self.cid, self.message, self.task = owner_id, cid, None, None
+        self.add_item(ToolSelect(self, vps_ids))
 
     async def _guard(self, interaction):
         if interaction.user.id != self.owner_id and not is_admin(interaction):
@@ -4966,77 +5268,197 @@ class ManageView(discord.ui.View):
             return None
         return v
 
+    def start_live(self):
+        if self.task:
+            self.task.cancel()
+        self.task = _bg(self._live())
+
+    async def _live(self):
+        end = time.time() + 600   # ephemeral messages can only be edited for 15 minutes
+        while self.message and not self.is_finished():
+            await asyncio.sleep(6)
+            v = load()["vps"].get(self.cid)
+            if not v:
+                return
+            live = time.time() < end
+            try:
+                await self.message.edit(embed=await _manage_embed(self.cid, v, live), view=self)
+            except Exception as ex:
+                print(f"live panel stopped: {ex}")
+                return
+            if not live:
+                return
+
+    async def redraw(self, interaction):
+        await interaction.response.defer()
+        v = load()["vps"].get(self.cid)
+        if v:
+            await interaction.edit_original_response(embed=await _manage_embed(self.cid, v), view=self)
+            self.start_live()
+
     async def on_timeout(self):
+        if self.task:
+            self.task.cancel()
         try:
             if self.message:
                 await self.message.edit(view=None)
         except Exception:
             pass
 
-    @discord.ui.button(label="Start", emoji="▶️", style=discord.ButtonStyle.success, row=0)
-    async def b_start(self, interaction: discord.Interaction, button: discord.ui.Button):
+    async def _run(self, interaction, fn, active=True):
         v = await self._guard(interaction)
+        if v is None or (active and not await check_active(interaction, v, self.cid)):
+            return
+        await fn(interaction, self.cid, v)
+
+    async def _cmd(self, interaction, command, *args):
+        if await self._guard(interaction) is not None:
+            await command.callback(interaction, self.cid, *args)
+
+    async def _ask(self, interaction, title, label, action, **kw):
+        if await self._guard(interaction) is not None:
+            await interaction.response.send_modal(AskModal(title, label, action, **kw))
+
+    # row 0
+    @discord.ui.button(label="Reinstall", emoji="🗑️", style=discord.ButtonStyle.danger, row=0)
+    async def b_reinstall(self, i, b):
+        await self._cmd(i, rebuild)
+
+    @discord.ui.button(label="Start", emoji="🟢", style=discord.ButtonStyle.success, row=0)
+    async def b_start(self, i, b):
+        v = await self._guard(i)
         if v is None:
             return
         if REQUIRE_VOUCH and not v.get("vouched"):
-            return await interaction.response.send_message(f"❌ First run `/vouch {self.cid}`.", ephemeral=True)
-        if not await check_active(interaction, v, self.cid):
+            return await i.response.send_message(f"❌ First run `/vouch {self.cid}`.", ephemeral=True)
+        if await check_active(i, v, self.cid):
+            await flow_start(i, self.cid, v)
+
+    @discord.ui.button(label="Stop", emoji="🔴", style=discord.ButtonStyle.secondary, row=0)
+    async def b_stop(self, i, b):
+        await self._run(i, flow_stop, active=False)
+
+    @discord.ui.button(label="Restart", emoji="⚡", style=discord.ButtonStyle.primary, row=0)
+    async def b_restart(self, i, b):
+        await self._run(i, flow_restart)
+
+    @discord.ui.button(label="Stats", emoji="📊", style=discord.ButtonStyle.secondary, row=0)
+    async def b_stats(self, i, b):
+        await self._cmd(i, status)
+
+    # row 1
+    @discord.ui.button(label="Network", emoji="🛜", style=discord.ButtonStyle.primary, row=1)
+    async def b_net(self, i, b):
+        v = await self._guard(i)
+        if v is None or await _need_vps(i, self.cid) is None:
             return
-        await flow_start(interaction, self.cid, v)
+        rc, out = await vps_exec(self.cid, "ip -brief addr 2>/dev/null || hostname -I", 30)
+        await i.followup.send(f"🌐 Shared IPv4: `{_port_share_ip(v)}`\n{_codeblock(out, 800)}"
+                              f"{ports_text(v)[:800] if ports_of(v) else 'Koi port forward nahi hai.'}", ephemeral=True)
 
-    @discord.ui.button(label="Stop", emoji="⏹️", style=discord.ButtonStyle.danger, row=0)
-    async def b_stop(self, interaction: discord.Interaction, button: discord.ui.Button):
-        v = await self._guard(interaction)
-        if v is not None:
-            await flow_stop(interaction, self.cid, v)
+    @discord.ui.button(label="Backup", emoji="🗄️", style=discord.ButtonStyle.success, row=1)
+    async def b_backup(self, i, b):
+        await self._cmd(i, snap_create, time.strftime("bk-%Y%m%d-%H%M%S"))
 
-    @discord.ui.button(label="Restart", emoji="🔄", style=discord.ButtonStyle.primary, row=0)
-    async def b_restart(self, interaction: discord.Interaction, button: discord.ui.Button):
-        v = await self._guard(interaction)
-        if v is not None and await check_active(interaction, v, self.cid):
-            await flow_restart(interaction, self.cid, v)
-
-    @discord.ui.button(label="Shell link", emoji="🔑", style=discord.ButtonStyle.primary, row=0)
-    async def b_sshx(self, interaction: discord.Interaction, button: discord.ui.Button):
-        v = await self._guard(interaction)
-        if v is not None and await check_active(interaction, v, self.cid):
-            await flow_regen(interaction, self.cid, v)
-
-    @discord.ui.button(label="Status", emoji="📊", style=discord.ButtonStyle.secondary, row=0)
-    async def b_status(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if await self._guard(interaction) is not None:
-            await status.callback(interaction, self.cid)
-
-    @discord.ui.button(label="Renew", emoji="🔁", style=discord.ButtonStyle.secondary, row=1)
-    async def b_renew(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if await self._guard(interaction) is not None:
-            await renew.callback(interaction, self.cid)
-
-    @discord.ui.button(label="Upgrade", emoji="⬆️", style=discord.ButtonStyle.secondary, row=1)
-    async def b_upgrade(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if await self._guard(interaction) is not None:
-            await upgrade.callback(interaction, self.cid)
-
-    @discord.ui.button(label="Rebuild", emoji="🧱", style=discord.ButtonStyle.secondary, row=1)
-    async def b_rebuild(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if await self._guard(interaction) is not None:
-            await rebuild.callback(interaction, self.cid)
-
-    @discord.ui.button(label="Delete", emoji="🗑️", style=discord.ButtonStyle.danger, row=1)
-    async def b_delete(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if await self._guard(interaction) is None:
-            return
-        await interaction.response.send_message(
-            f"⚠️ Delete `{self.cid}` and **all its data** permanently?",
-            view=ConfirmDelete(interaction.user.id, self.cid), ephemeral=True)
-
-    @discord.ui.button(label="Refresh", emoji="♻️", style=discord.ButtonStyle.secondary, row=1)
-    async def b_refresh(self, interaction: discord.Interaction, button: discord.ui.Button):
-        v = await self._guard(interaction)
+    @discord.ui.button(label="Password", emoji="🔐", style=discord.ButtonStyle.primary, row=1)
+    async def b_pass(self, i, b):
+        v = await self._guard(i)
         if v is None:
             return
-        await interaction.response.defer()
-        await interaction.edit_original_response(embed=await _manage_embed(self.cid, v), view=self)
+        pw = v.get("ssh_pass")
+        await i.response.send_message(f"🔑 root password: ||{pw}||" if pw else
+                                      "Saved password nahi hai. **Change Password** se naya set karein.", ephemeral=True)
+
+    @discord.ui.button(label="Change Password", emoji="🔏", style=discord.ButtonStyle.primary, row=1)
+    async def b_chpass(self, i, b):
+        cid = self.cid
+
+        async def done(x, pw):
+            if not re.fullmatch(r"[\w@#%+=.-]{8,64}", pw):
+                return await x.response.send_message("❌ 8-64 characters: letters, numbers, @#%+=._-", ephemeral=True)
+            if await _need_vps(x, cid) is None:
+                return
+            rc, out = await vps_exec(cid, f"printf '%s\\n' {shlex.quote('root:' + pw)} | chpasswd", 40)
+            if rc == 0:
+                db = load()
+                if cid in db["vps"]:
+                    db["vps"][cid]["ssh_pass"] = pw
+                    save(db)
+            await x.followup.send("✅ Password badal gaya." if rc == 0 else _codeblock(out, 500), ephemeral=True)
+
+        await self._ask(i, "Change Password", "Naya root password", done, max_length=64)
+
+    @discord.ui.button(label="File Manager", emoji="📒", style=discord.ButtonStyle.primary, row=1)
+    async def b_files(self, i, b):
+        cid = self.cid
+
+        async def done(x, path):
+            await vps_files_cmd.callback(x, cid, path)
+
+        await self._ask(i, "File Manager", "Folder path", done, placeholder="/root")
+
+    # row 2
+    @discord.ui.button(label="SSH", emoji="➕", style=discord.ButtonStyle.primary, row=2)
+    async def b_ssh(self, i, b):
+        await self._cmd(i, ssh_info)
+
+    @discord.ui.button(label="SSHX", emoji="🖥️", style=discord.ButtonStyle.primary, row=2)
+    async def b_sshx(self, i, b):
+        await self._run(i, flow_regen)
+
+    @discord.ui.button(label="Cloudflared", emoji="🟠", style=discord.ButtonStyle.primary, row=2)
+    async def b_cf(self, i, b):
+        cid = self.cid
+        await self._ask(i, "Cloudflared tunnel", "Web port",
+                        lambda x, t: _tunnel(x, cid, "cloudflared", t), placeholder="80", max_length=5)
+
+    @discord.ui.button(label="Pinggy", emoji="📡", style=discord.ButtonStyle.primary, row=2)
+    async def b_pinggy(self, i, b):
+        cid = self.cid
+        await self._ask(i, "Pinggy tunnel", "Web port",
+                        lambda x, t: _tunnel(x, cid, "pinggy", t), placeholder="80", max_length=5)
+
+    @discord.ui.button(label="Ports", emoji="🛜", style=discord.ButtonStyle.primary, row=2)
+    async def b_ports(self, i, b):
+        cid = self.cid
+
+        async def done(x, t):
+            if _port_of(t) is None:
+                return await x.response.send_message("❌ Port 1-65535 hona chahiye.", ephemeral=True)
+            await port_add.callback(x, cid, int(t))
+
+        await self._ask(i, "Add port", "VPS ke andar ka port", done, placeholder="25565", max_length=5)
+
+    # row 3
+    @discord.ui.button(label="Health", emoji="🩺", style=discord.ButtonStyle.success, row=3)
+    async def b_health(self, i, b):
+        v = await self._guard(i)
+        if v is None or await _need_vps(i, self.cid) is None:
+            return
+        rc, out = await vps_exec(self.cid, "free | awk '/^Mem:/{print \"RAM used:\", int($3*100/$2)\"%\"}'; "
+                                 "df -h / | tail -1 | awk '{print \"Disk used:\", $(NF-1)}'; "
+                                 "echo \"Load: $(cut -d' ' -f1-3 /proc/loadavg)\"; "
+                                 "echo 'Failed services:'; systemctl --failed --no-legend 2>/dev/null | head -5", 40)
+        await i.followup.send(f"🩺 **Health check**\n{_codeblock(out, 1200)}", ephemeral=True)
+
+    @discord.ui.button(label="Delete VPS", emoji="🗑️", style=discord.ButtonStyle.danger, row=3)
+    async def b_delete(self, i, b):
+        if await self._guard(i) is not None:
+            await i.response.send_message(f"⚠️ Delete `{self.cid}` and **all its data** permanently?",
+                                          view=ConfirmDelete(i.user.id, self.cid), ephemeral=True)
+
+    @discord.ui.button(label="Refresh", emoji="↪️", style=discord.ButtonStyle.secondary, row=3)
+    async def b_refresh(self, i, b):
+        if await self._guard(i) is not None:
+            await self.redraw(i)
+
+    @discord.ui.button(label="Renew", emoji="🔁", style=discord.ButtonStyle.secondary, row=3)
+    async def b_renew(self, i, b):
+        await self._cmd(i, renew)
+
+    @discord.ui.button(label="Upgrade", emoji="⬆️", style=discord.ButtonStyle.secondary, row=3)
+    async def b_upgrade(self, i, b):
+        await self._cmd(i, upgrade)
 
 
 async def _open_manage(interaction, container_id):
@@ -5053,8 +5475,16 @@ async def _open_manage(interaction, container_id):
         return await interaction.response.send_message("📭 You have no VPS yet. Use `/claim` or `/buy`.", ephemeral=True)
     await interaction.response.defer(ephemeral=True)
     view = ManageView(interaction.user.id, cid, mine if len(mine) > 1 else [cid])
-    view.message = await interaction.followup.send(embed=await _manage_embed(cid, load()["vps"][cid]),
-                                                   view=view, ephemeral=True, wait=True)
+    msg = await interaction.followup.send(embed=_boot_embed(1), ephemeral=True, wait=True)
+    for step in (2, 3):                      # opening animation
+        await asyncio.sleep(0.45)
+        try:
+            await msg.edit(embed=_boot_embed(step))
+        except Exception:
+            break
+    await msg.edit(embed=await _manage_embed(cid, load()["vps"][cid]), view=view)
+    view.message = msg
+    view.start_live()
 
 
 @tree.command(name="manage", description="Open your VPS control panel (start, stop, tools, upgrade, renew...)")

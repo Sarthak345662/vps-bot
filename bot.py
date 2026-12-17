@@ -155,7 +155,7 @@ class VpsBot(discord.Client):
 
 
 bot = VpsBot(intents=intents, status=discord.Status.dnd,
-             activity=discord.Activity(type=discord.ActivityType.watching, name="☁️ Legacy Cloud V1"))
+             activity=discord.Activity(type=discord.ActivityType.watching, name=f"☁️ {BOT_NAME}"))
 class _SilentCheck(app_commands.CheckFailure):
     """Check failed AND the user was already told why (no second message)."""
 
@@ -1391,6 +1391,11 @@ async def _fake_proc_args(cid, plan, nid=None):
                 ("Shmem", 0), ("SReclaimable", 0)]
         await put_file(nid, f"{d}/meminfo", "".join(f"{k + ':':<16}{v:>10} kB\n" for k, v in rows))
         args = ["-v", f"{d}/meminfo:/proc/meminfo:ro"]
+        # lxcfs (if the node has it) gives LIVE usage inside the plan's RAM limit; else the static file above.
+        lxcfs = "/var/lib/lxcfs/proc"
+        rc, _ = await dsh(nid, "test", "-r", f"{lxcfs}/meminfo")
+        if rc == 0:
+            args = ["-v", f"{lxcfs}/meminfo:/proc/meminfo:ro", "-v", f"{lxcfs}/swaps:/proc/swaps:ro"]
         n = max(1, math.ceil(float(plan["cpus"])))
         try:
             if _remote(nid):
@@ -1470,7 +1475,7 @@ async def _docker_create(plan):
     base = ["docker", "run", "-d", "--name", cid,
             "--label", "sarthak.vps=1",
             "--hostname", VPS_HOSTNAME, "-w", "/root", "-u", "0:0",
-            "--memory", plan["ram"], "--cpus", _cpu_cap(plan["cpus"], nid), "--pids-limit", PIDS_LIMIT,
+            "--memory", plan["ram"], "--memory-swap", plan["ram"], "--cpus", _cpu_cap(plan["cpus"], nid), "--pids-limit", PIDS_LIMIT,
             "--restart", "unless-stopped"] + _dind_args() + ssh + extra
     tag = _os_tag(plan.get("os"))
     disk = plan.get("disk")
@@ -1490,6 +1495,7 @@ async def _docker_create(plan):
         pw = VM_SSH[cid]["ssh_pass"]
         await dsh(nid, "docker", "exec", cid, "bash", "-c",
                   f"mkdir -p /run/sshd; echo root:{pw} | chpasswd; pgrep -x sshd >/dev/null || /usr/sbin/sshd")
+        await _install_menu(cid)   # SSH users may log in before any sshx link is made
     return cid, None
 
 
@@ -2089,14 +2095,71 @@ async def vm_running_count(ids):
 
 _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
+# ---------- in-VPS terminal GUI: banner on login + `vps` menu ----------
+VPS_MENU = r"""#!/bin/bash
+B=__BRAND__
+C=$'\e[1;36m'; G=$'\e[1;32m'; N=$'\e[0m'
+banner() {
+  echo "${C}==============================================${N}"
+  echo "${C}   $B  -  VPS PANEL${N}"
+  echo "${C}==============================================${N}"
+  echo " ${G}RAM ${N} : $(free -m | awk '/^Mem:/{printf "%s / %s MB", $3, $2}')"
+  echo " ${G}CPU ${N} : $(nproc) core(s)"
+  echo " ${G}Disk${N} : $(df -h / | awk 'NR==2{printf "%s / %s", $3, $2}')"
+  echo " ${G}Host${N} : $(hostname)"
+  echo " Type ${C}vps${N} to open the menu"
+}
+[ "$1" = "banner" ] && { banner; exit 0; }
+while true; do
+  clear 2>/dev/null; banner
+  echo
+  echo " 1) Live processes (htop)"
+  echo " 2) Disk usage"
+  echo " 3) Open ports"
+  echo " 4) Update packages"
+  echo " 5) New web terminal link (sshx)"
+  echo " 0) Exit"
+  read -rp " Choose: " x || break
+  case "$x" in
+    1) htop ;;
+    2) df -h ;;
+    3) ss -tulpn 2>/dev/null || echo "ss not installed (apt install iproute2)" ;;
+    4) apt-get update && apt-get upgrade ;;
+    5) sshx ;;
+    0) break ;;
+    *) continue ;;
+  esac
+  read -rp " Press Enter..." _ || break
+done
+"""
+
+
+async def _install_menu(cid):
+    """Put the `vps` menu + login banner inside a VPS. Best effort, safe to run again."""
+    nid = _nid_of(cid)
+    script = VPS_MENU.replace("__BRAND__", shlex.quote(BOT_NAME))
+    b64 = base64.b64encode(script.encode()).decode()
+    cmd = (f"echo {b64} | base64 -d > /usr/local/bin/vps && chmod 755 /usr/local/bin/vps; "
+           "grep -q 'vps banner' /root/.bashrc 2>/dev/null || "
+           "echo '[[ $- == *i* ]] && /usr/local/bin/vps banner' >> /root/.bashrc")
+    try:
+        if _is_lxc(cid):
+            await lxx(nid, cid, cmd)
+        else:
+            await dsh(nid, "docker", "exec", cid, "bash", "-c", cmd)
+    except Exception as ex:
+        print(f"menu install failed ({cid}): {ex}")
+
 
 async def get_sshx_link(cid):
     """Start the VPS, (re)start sshx, return the new link."""
     if _is_lxc(cid):
+        await _install_menu(cid)
         return await _lxc_sshx(cid)
     nid = _nid_of(cid)
     if _docker_on(nid):
         await dsh(nid, "docker", "start", cid)
+        await _install_menu(cid)
         if load()["vps"].get(cid, {}).get("ssh_port"):
             await dsh(nid, "docker", "exec", cid, "bash", "-c",
                       "mkdir -p /run/sshd; pgrep -x sshd >/dev/null || /usr/sbin/sshd")
@@ -2326,7 +2389,9 @@ def invites_embed(db, target):
 #            PRESENCE (Do Not Disturb + live VPS count)
 # =====================================================
 PRESENCE_ROTATE = max(15, int(os.getenv("PRESENCE_ROTATE", "20")))   # seconds between status changes
-PRESENCE_CLOUD_TEXT = os.getenv("PRESENCE_CLOUD_TEXT", "Legacy Cloud V1")
+PRESENCE_CLOUD_TEXT = os.getenv("PRESENCE_CLOUD_TEXT", "").strip()
+if PRESENCE_CLOUD_TEXT in ("", "Legacy Cloud V1"):   # old default -> follow the bot name
+    PRESENCE_CLOUD_TEXT = BOT_NAME
 _PRESENCE_TASK = None
 _PRESENCE_LAST = None
 _PRESENCE_IDX = 0

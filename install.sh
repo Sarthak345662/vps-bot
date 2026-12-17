@@ -1569,27 +1569,27 @@ EF4iEbA2a/daJICVsXqVBsMLfwdHR4jD0REejrEmAh/mqFClPtl9Kivo4pGF94DnDSI0fCii4gFM
 JWvUdx/gq4dQ/t8AzF6JfGaIAAA=
 B64EOF
   base64 -d <<'B64EOF' | gzip -dc > "$INSTALL_DIR/setup-lxc.sh"
-H4sIAAAAAAACA6VWbXPiNhD+7l+xRzJ5aSsMN/3QJEdmCDgt0xQyhqTt9ToZ2RagYiSfJJNwl/vv
-fWxDQuYgN9N+sS3t7qPVvjzrvTd+bo0fSeULtaCI26m3Rz1lHU9Ti484t3R09UfnmLQiTl0RSa78
-myhXLqepto64SigzIuNGWJKOxtqQmwq6vR5SpF2dwhyWlozGwrPCERPeX1TbP5IJsfy4Ri1q0N/0
-+EifScRTTbVNi9oZiQfANs/oiyceMm0cdYOLXrt/dxkO+qOg320praRywvDYyYXwLnr9Vq3mxXo+
-L5xjC5LlPc79RCx8lacpvT0/aNLBARWqpRAesU9wChs1OAPRhnn6EO8yhsiTY3phfVbcX3lEPHNs
-ggvnWcKdIPbx48amrIJMbFkIKM5NSjFnsTBOjmUMA0sTlWcTSm3EjEgFt4Jk5niUQhQ5M7YsM3pi
-AVonX7jY13atiD249WbXaVsD8uQ30XyWSEMsq2AB4s/E0khVHkaVs2xsh1c0dS6zp76fzSa2/olH
-UbqsI3SFfp3bmJj+GsNf6UFewXFH589qVucmFraeSuvqyUqZlS4zW16/vlKhd++CwcgLVLGZnNJS
-WG+0zIQ9pURE3k3Yw9cuD0tAvwL0hrl0hdn+59sgHPYG/bvOoBv0278FX7yOnmdaCeUgn3OpvLaJ
-p1CPXW5Km6ME2MSQDZQh4xvSY28oJ0ok7GJ5+nocinsUsdhaM/RqHqEwlng8FzORXVon5rFLSZTB
-gXdK3+9oBLSeM7nwgLJHM2GUSCmSzlJXx1gi9FYmgoEGSAmRWG+uE1ReJEgvhEn5cifik2Jk7pRw
-Y5miTXdql/Eb0+EK9YPatPqgDtdFAtQcPcBSzRMUiOXGTfmMoReRWDX2ShY5hGVdZosf8bgDKd1z
-k7SaTxgIEKID65MT9hVAJSR2T1tBdl5gD4kw1jEn52hVBdo6sk4bPhGUaZ3S94iDTCYoi7I5C76g
-tUJR7cgSDpmjHWK7APTzMY80Acci51R/atOSd1ak01qldkU+1Ov3Rq1atceTuVSlOwWZpmCRSpo+
-JOvdsn7aty2U8pjYxc9wROcuy12LL7hMyV9w46cygh+uWLNm8QWGSGI6bLCTw+MzGr6H+RFQ6Dv6
-qUE+NRsNOoagcHL4vkZs4uhto9Go+BXqxWJDnILln4XNBlzaLzyFMzx3Gq9VrFjEUZfg5pIEN/Zj
-I9A0qAudrUC3ZOobmCC+qhGq4i/mXjHOylmH6WXpchD+3g67BOtuOLgmdk4pOrNQKjqkyjCWRueT
-qVeMw4uQygQgGZFpYJwkeJ1RoqskygzJVzOyU3Qo8hnWtk2bzXG2HgK7CfxJhfWpO+j8GoTsZhiE
-Oyv3pU3nhQ2TK6/YP9TudILr0TaYZ+veN6xfP0yv1ee4slIOU32GNMUOxAdCDIaj9sVVb/hL0P0h
-DK7ao6D7H/36PwdVlJtgKnhlE0s11tuSVv3PoCzuwqDd/ROsqlpVw2787hTiy3bvKui++Nn5F+/X
-lPKcCQAA
+H4sIAAAAAAACA6VWbW/bNhD+rl9xdYom2UbLCfZhTeoAjq1sxjK7kN1u6zoElETbnCVSJSk37st/
+30PJSRzUboHtiyTy7h4e7+U5HTwJK2vCRKpQqBUl3C6CAxoq63ieW3yklaWj6z/6x6QVcRqIRHIV
+vkoq5SpaaOuIq4xKI0puhCXpaKYNuYWg1y8nlGjXpriCpSWjsQiscMREUBXcLqlzekpEB8RLR0ux
+tjUWoDTNZA60ogJ+IrDFM57kgpK11w3+otbTI5kRq45b1KUO/U2fPtFHEulCU2v7vNY5iVs4dXJO
+nwNxW2rjaBBdDnujm6t4PJpGo0FXaSWVE4anTq5EcDkcdVutINVF4d1hK5J1FC7CTKxCVeU5nV48
+O6Fnz8ir1kJ4xD7AKWy04AxEW+b5bbrPGKJAzuiR9bmPngrI35TNEa6qzLgTxN6929qUTYqIrb2A
+0srklHKWCuPkTKYwsDRXVTmn3CbMiFxwK0iWzsfRUuLMzLLS6LkFaJtC4dJQ2ztF7MGtJ/tO2xmQ
+e7+JimUmDbGygQVIiOwaqerDqHGWzezkmhbOlfYsDMvl3LY/8CTJ122Ezuu3uU2J6S8xwo0e5A0c
+d3TxoGZ1ZVJh27m0rp1tlFntMrP19dsbFXrxIhpPg0j5zeyM1sIG03Up7BllIglexUN87fOwBgwb
+wGBSSefNnn58HcWT4Xh00x8PolHvt+hz0NdFqZVQDvKCSxX0TLqAeuoqU9scZcAmhmygDBnfkh4H
+EzlXImOX67Ovx8Hfw8diZ83QV/MIhZnE46GYiezaOlGkLidRBwfeKf1+TyOg9ZypRACUA7SxUSKn
+RDpLA51iidBbmQkGEiElRGaDQmeoPPS1XgmT8/VexHvFxNwo4UAKaNO92nX8ZnS4QX2rtq3eqsO7
+IgFqhR5gueYZCsRy4xZ8ydCLSKyaBTWLHMKyLcvVj3jcgNLec5N1T+4xECBEB9bPn7MvABohsfe0
+E2TvBQ6QCGMdc7JAqyrQ1pF12vC5oFLrnL5HHGQ2R1nUzen5gu4UfLUjSzikQDukdgXoh2M+0Ry0
+ipxT+75Na97ZkE53k9oN+dBwNJx2W80ezwqpanc8meZgkUaa32Z3u3X99F53UcozYpc/wxFdubJy
+Xb7iMqdwxU2YywR+OL9mJ/4LDJGldNhhzw+Pz2nyBuZHQKHv6KcOhXTS6dAxBN7JyZsWsbmj006n
+0/Ar1P1iS5yD5R+EJx249NR7Cmd45TRem1ixhKMuwc01CW7tp5gzTqAudLkB3ZGpb2CC+JpGaIrf
+T00/DOtJidln6Woc/96LBwTrQTx+SeyCcnSmV/Id0mQYS6Or+SLww/QypjoBSEZiOhgnGV7nlOkm
+ibJE8tWS7AIdinzGrV3TZnuc3Q2B/QR+r8JGNBj3f41i9moSxXsr97FN/5ENkxuv2D/U6/ejl9Nd
+MA/Ww29Yf/0wfade4MpKOUz1JdKUOhAfCDGaTHuX18PJL9Hghzi67k2jwX/06/8c1FBuhqkQ1E0s
+1UzvSlrzP4OyuImj3uBPsKrqNg279bvjxVe94XU0ePSz8y+pbpD02gkAAA==
 B64EOF
   chmod 755 "$INSTALL_DIR/setup-lxc.sh"
 
@@ -1705,7 +1705,18 @@ apt_run() {
   return 1
 }
 
+# An earlier version saved the Incus repo key as root-only, which breaks "apt update".
+fix_apt_perms() {
+  [ -d /etc/apt/keyrings ] && chmod 755 /etc/apt/keyrings
+  local f
+  for f in /etc/apt/keyrings/zabbly.asc /etc/apt/sources.list.d/zabbly-incus-stable.sources; do
+    [ -f "$f" ] && chmod 644 "$f"
+  done
+  return 0
+}
+
 install_deps() {
+  fix_apt_perms
   run "Refreshing package lists (apt update)" apt_run $APT update
   if [ "${UPGRADE_SYSTEM:-0}" = 1 ]; then run "Upgrading installed packages (apt upgrade)" apt_run $APT upgrade; fi
   run "Installing python3, venv, pip, git, curl, iptables, jq, unzip..." \
@@ -1853,6 +1864,7 @@ EXPIRE_GRACE_DAYS=3
 SNAP_MAX=3
 EOF
   chmod 600 "$envf"
+  umask 022   # only .env is private
   ok ".env written ($envf)"
   ENGINE_CHOSEN="$engine"; BOT_IP="$ip"
 }

@@ -1628,6 +1628,11 @@ async def _fake_proc_args(cid, plan, nid=None):
             await put_file(nid, df_path, df_script)
             await _chmod(nid, df_path, 0o755)
             args += ["-v", f"{df_path}:/usr/local/bin/df:ro"]
+        # CPU: `nproc` shows only the plan's cores (nproc ignores /proc/cpuinfo, so wrap it).
+        np_path = f"{d}/nproc"
+        await put_file(nid, np_path, f"#!/bin/sh\n[ \"$1\" = \"--all\" ] && echo {n} || echo {n}\n")
+        await _chmod(nid, np_path, 0o755)
+        args += ["-v", f"{np_path}:/usr/local/bin/nproc:ro"]
         # Uptime: /proc/uptime shows time since this VPS was started (not host uptime).
         up_path = _uptime_path(cid, nid)
         await put_file(nid, up_path, "0.00 0.00\n")
@@ -1830,6 +1835,57 @@ async def _lxc_wait_net(nid, cid, tries=45):
     return False
 
 
+_LXC_STORAGE_OK = set()
+
+
+async def _lxc_ensure_storage(nid=None):
+    """Incus/LXD can be installed but never initialised. Then the default profile has no root disk
+    ("Failed getting root disk: No root device could be found") or no network. Repair both.
+    Returns an error string or None."""
+    key = str(nid or "")
+    if key in _LXC_STORAGE_OK:
+        return None
+    rc, prof = await lx(nid, "profile", "show", "default", timeout=60)
+    if rc != 0:
+        return f"Cannot read the LXC default profile:\n{prof[-500:]}"
+    if not re.search(r"(?m)^\s+root:\s*$", prof):
+        rc, out = await lx(nid, "storage", "list", "--format", "csv", timeout=60)
+        pool = ""
+        if rc == 0:
+            for line in out.splitlines():
+                if line.strip():
+                    pool = line.split(",")[0].strip().strip('"')
+                    break
+        if not pool:
+            pool = "default"
+            rc, out = await lx(nid, "storage", "create", pool, "dir", timeout=180)
+            if rc != 0 and "already exists" not in out.lower():
+                return f"Could not create an LXC storage pool:\n{out[-600:]}"
+        rc, out = await lx(nid, "profile", "device", "add", "default", "root", "disk", "path=/", f"pool={pool}", timeout=60)
+        if rc != 0 and "already exists" not in out.lower():
+            return f"Could not add the root disk to the LXC default profile:\n{out[-600:]}"
+    if not re.search(r"(?m)^\s+type:\s*nic", prof):
+        rc, out = await lx(nid, "network", "list", "--format", "csv", timeout=60)
+        net = ""
+        if rc == 0:
+            for line in out.splitlines():
+                c = [x.strip().strip('"') for x in line.split(",")]
+                if len(c) > 2 and c[1] == "bridge" and c[2].upper() in ("YES", "TRUE"):
+                    net = c[0]
+                    break
+        if not net:
+            net = "incusbr0" if _lxc_bin(nid) == "incus" else "lxdbr0"
+            rc, out = await lx(nid, "network", "create", net, timeout=120)
+            if rc != 0 and "already exists" not in out.lower():
+                return f"Could not create an LXC network:\n{out[-600:]}"
+        rc, out = await lx(nid, "profile", "device", "add", "default", "eth0", "nic", f"network={net}", "name=eth0", timeout=60)
+        if rc != 0 and "already exists" not in out.lower():
+            return f"Could not add a network to the LXC default profile:\n{out[-600:]}"
+    _LXC_STORAGE_OK.add(key)
+    return None
+
+
+
 async def _lxc_ensure_base_image(os_key=None, nid=None):
     """Build the base image once. Returns an error string or None."""
     os_key = os_key if os_key in OS_CHOICES else DEFAULT_OS
@@ -1845,6 +1901,9 @@ async def _lxc_ensure_base_image(os_key=None, nid=None):
         if rc == 0:
             _LXC_READY.add(key)
             return None
+        serr = await _lxc_ensure_storage(nid)
+        if serr:
+            return serr
         tmp = "zbuild-" + secrets.token_hex(3)
         rc, out = await lx(nid, "launch", LXC_IMAGES[os_key], tmp, "-c", "security.nesting=true", timeout=900)
         if rc != 0:
@@ -1885,7 +1944,7 @@ async def _lxc_post_boot(nid, cid):
 
 async def _lxc_create(plan):
     nid = plan.get("node_id")
-    err = await _lxc_ensure_base_image(plan.get("os"), nid)
+    err = await _lxc_ensure_storage(nid) or await _lxc_ensure_base_image(plan.get("os"), nid)
     if err:
         return None, f"LXC base image build failed:\n{err}"
     cid = plan.get("cid") or secrets.token_hex(6)
@@ -2130,7 +2189,16 @@ async def vm_create(plan):
         cid, err = await _lxc_create(plan)
         if cid:
             VM_ENGINE[cid] = "lxc"
-        return cid, err
+            return cid, err
+        if eng is None and _docker_on(nid):
+            # LXC is broken on this host (no storage, no kernel support, nested container...) -> Docker VPS instead
+            print(f"LXC create failed, falling back to Docker: {err}")
+            cid, derr = await _docker_create(plan)
+            if cid:
+                VM_NOTES[cid] = (VM_NOTES.get(cid, "") + " LXC did not work on this host, so this VPS runs on Docker.").strip()
+                return cid, None
+            return None, f"LXC failed:\n{err}\n\nDocker fallback failed:\n{derr}"[:1500]
+        return None, err
     if _docker_on(plan.get("node_id")):
         return await _docker_create(plan)
     err = await asyncio.to_thread(_ensure_sshx)
@@ -2599,12 +2667,13 @@ def invites_embed(db, target):
 # =====================================================
 PRESENCE_ROTATE = max(15, int(os.getenv("PRESENCE_ROTATE", "20")))   # seconds between status changes
 PRESENCE_CLOUD_TEXT = os.getenv("PRESENCE_CLOUD_TEXT", "").strip()
-if PRESENCE_CLOUD_TEXT in ("", "Legacy Cloud V1"):   # old default -> follow the bot name
-    PRESENCE_CLOUD_TEXT = BOT_NAME
+if PRESENCE_CLOUD_TEXT.lower() in ("", "legacy cloud", "legacy cloud v1", "legacy cloud v2"):   # old default -> Sarthak Cloud
+    PRESENCE_CLOUD_TEXT = "Sarthak Cloud"
 _PRESENCE_TASK = None
 _PRESENCE_LAST = None
 _PRESENCE_IDX = 0
 _PRESENCE_LOCK = None
+_PRESENCE_PREV = {}
 _PRESENCE_RUN = {"n": 0, "t": 0.0}   # cached real "running" count
 
 
@@ -2638,8 +2707,16 @@ async def _refresh_presence(advance=False, force=False):
             total, _ = _vps_counts()   # read AFTER the await so create/delete is never stale
             running = min(_PRESENCE_RUN["n"], total)
             texts = _presence_texts(total, running)
+            prev = _PRESENCE_PREV.get("v")
+            _PRESENCE_PREV["v"] = (total, running)
             if advance:
                 _PRESENCE_IDX = (_PRESENCE_IDX + 1) % len(texts)
+            elif prev and force:
+                # a command changed something -> show that number right away, rotation continues from there
+                if prev[0] != total:
+                    _PRESENCE_IDX = 0       # 📦 created count
+                elif prev[1] != running:
+                    _PRESENCE_IDX = 1       # 🖥️ running count
             text = texts[_PRESENCE_IDX % len(texts)]
             if text == _PRESENCE_LAST:
                 return
@@ -6081,87 +6158,180 @@ tree.add_command(sys_g)
 # =====================================================
 #                  /help (interactive menu)
 # =====================================================
+def _cmd_index():
+    """{'vps info': 'description', ...} read live from the registered slash commands, so /help is never out of date."""
+    idx = {}
+    try:
+        for c in tree.walk_commands():
+            idx[c.qualified_name] = re.sub(r"^\[[^\]]*\]\s*", "", (c.description or "").strip())
+    except Exception:
+        pass
+    return idx
+
+
+def _cmd_fields(idx, title, names, note=""):
+    """Turn command names into 1+ embed fields: one line per command with its description."""
+    lines = []
+    for n in names:
+        if idx and n not in idx:
+            continue
+        d = idx.get(n, "")
+        lines.append(f"`/{n}` — {d}"[:160] if d else f"`/{n}`")
+    if not lines:
+        return []
+    out, cur = [], note + ("\n" if note else "")
+    for ln in lines:
+        if len(cur) + len(ln) + 1 > 1000:
+            out.append(cur.rstrip())
+            cur = ""
+        cur += ln + "\n"
+    out.append(cur.rstrip())
+    return [(title if k == 0 else f"{title} (cont.)", v) for k, v in enumerate(out)]
+
+
 def _help_pages(admin, owner, trial):
-    def page(title, desc, fields):
-        e = discord.Embed(title=title, description=desc, color=BLUE)
-        for n, val in fields:
-            e.add_field(name=n, value=val[:1024], inline=False)
-        e.set_footer(text=f"{BOT_NAME} • /help • pick a category below")
+    idx = _cmd_index()
+
+    def page(title, desc, sections, color=BLUE):
+        e = discord.Embed(title=title, description=desc, color=color)
+        for sec in sections:
+            if isinstance(sec[1], str):          # plain (name, text) field
+                e.add_field(name=sec[0], value=sec[1][:1024], inline=False)
+            else:                                # (name, [commands])
+                for n, v in _cmd_fields(idx, sec[0], sec[1]):
+                    e.add_field(name=n, value=v, inline=False)
         return e
 
+    total, running = _vps_counts()
     P = {}
-    P["home"] = ("Home", "🏠", "Overview", page(
-        f"📖 {BOT_NAME} — Help",
-        "Earn invites → claim a **Linux VPS (LXC with Docker inside)** → manage it from Discord.\n"
-        "Use the menu below to browse every command.",
-        [("⚡ Quick start", "`/manage` — your control panel with buttons\n`/claim` / `/buy` — get a VPS\n`/howto` steps: `/info howto`"),
-         ("🧭 Categories", "VPS • Tools • Install • Docker • Plans & Invites • Info • Fun" + (" • Staff" if (admin or trial) else ""))]))
-    P["vps"] = ("VPS", "🖥️", "Start, stop, ports, rebuild, snapshots", page(
-        "🖥️ VPS", "Everything about your VPS.", [
-            ("Control", "`/manage` `/panel` — button panel\n`/list` `/status` `/start` `/stop` `/restart` `/regen_sshx` `/ssh_info` `/delete` `/rebuild` `/vouch`"),
-            ("Network", "`/ip` `/port_add` `/port_list` `/port_remove`"),
-            ("More (`/vps ...`)", "`info` `exec` `files` `nick` `password` `snapshot_create` `snapshot_list` `snapshot_restore` `snapshot_delete`")]))
+    P["home"] = ("Home", "🏠", "Overview and quick start", page(
+        f"✨ {BOT_NAME} — Help Center",
+        "Get a **Linux VPS** (LXC / Docker, with root) and manage it fully from Discord.\n"
+        f"> 📦 **{total}** VPS created   •   🖥️ **{running}** running\n\n"
+        "Pick a category from the menu below, or use ◀ ▶ to flip through the pages.",
+        [("⚡ Quick start",
+          "**1.** `/claim` or `/buy` — get your VPS\n"
+          "**2.** `/manage` — control panel with buttons (start, stop, SSH, rebuild)\n"
+          "**3.** `/tool cpu` `/tool ram` — check what your VPS can do"),
+         ("📂 Categories",
+          "🖥️ **VPS** • 🧰 **Tools** • 📦 **Install** • 🐳 **Docker**\n"
+          "💎 **Plans & Invites** • ℹ️ **Info** • 🎮 **Fun**" + (" • 🧪 **Staff**" if (admin or trial) else "")
+          + (" • 🛠️ **Admin**" if admin else "") + (" • 👑 **Owner**" if owner else "")),
+         ("💡 Tip", "Type `/` in the chat to see every command with its description.")]))
+    P["vps"] = ("VPS", "🖥️", "Start, stop, SSH, ports, rebuild, snapshots", page(
+        "🖥️ Your VPS", "Everything about your VPS. Easiest way: **`/manage`** (buttons).", [
+            ("🎛️ Control", ["manage", "panel", "list", "status", "start", "stop", "restart", "rebuild", "delete", "regen_sshx", "ssh_info", "vouch"]),
+            ("🌐 Network & ports", ["ip", "port_add", "port_list", "port_remove"]),
+            ("🧩 More (`/vps ...`)", ["vps info", "vps exec", "vps files", "vps nick", "vps password",
+                                     "vps snapshot_create", "vps snapshot_list", "vps snapshot_restore", "vps snapshot_delete"])], BLUE))
     P["tools"] = ("Tools", "🧰", "CPU, RAM, disk, network, logs...", page(
-        "🧰 System tools — `/tool ...`", "Run inside your VPS (it must be running).", [
-            ("Info", "`cpu` `ram` `disk` `uptime` `os` `network` `listening` `processes` `services` `failed` `logs`"),
-            ("Tests", "`speedtest` `ping` `dns`"),
-            ("Maintenance", "`update` `cleanup`")]))
+        "🧰 System tools", "Run inside your VPS (it must be running).", [
+            ("📊 Info", ["tool cpu", "tool ram", "tool disk", "tool uptime", "tool os", "tool network", "tool listening",
+                         "tool processes", "tool services", "tool failed", "tool logs"]),
+            ("🧪 Tests", ["tool speedtest", "tool ping", "tool dns"]),
+            ("🧹 Maintenance", ["tool update", "tool cleanup"])], 0x06B6D4))
     P["install"] = ("Install", "📦", "One-click software installers", page(
-        "📦 Installers — `/install ...`", "Installs inside your VPS with apt.", [
-            ("Available", "`docker` `nodejs` `python` `java` `nginx` `mariadb` `redis` `golang` `tmux`")]))
+        "📦 One-click installers", "Installs inside your VPS with apt.", [
+            ("Available", ["install docker", "install nodejs", "install python", "install java", "install nginx",
+                           "install mariadb", "install redis", "install golang", "install tmux"])], 0x10B981))
     P["docker"] = ("Docker", "🐳", "Docker inside your VPS", page(
-        "🐳 Docker — `/docker ...`", "Every LXC VPS comes with Docker.", [
-            ("Commands", "`status` `ps` `images` `cleanup` `restart`\n`/install docker` repairs Docker")]))
+        "🐳 Docker", "LXC VPS come with Docker. If it is broken run `/install docker`.", [
+            ("Commands", ["docker status", "docker ps", "docker images", "docker cleanup", "docker restart"])], 0x2496ED))
     P["plans"] = ("Plans & Invites", "💎", "Invites, plans, renew, upgrade", page(
-        "💎 Plans & Invites", "", [
-            ("Invites", "`/invites` `/i` `/plans` `/leaderboard`"),
-            ("Get / keep", f"`/claim` `/buy` — claiming resets invites to 0\n`/renew` — +{RENEW_DAYS} days for {RENEW_COST} invites\n`/upgrade` — pay only the difference")]))
+        "💎 Plans & Invites", "Invite friends, collect invites, claim or upgrade your VPS.", [
+            ("🎟️ Invites", ["invites", "i", "plans", "leaderboard"]),
+            ("🛒 Get / keep", ["claim", "buy", "renew", "upgrade"]),
+            ("ℹ️ How it works", f"• Claiming resets your invites to 0\n• `/renew` gives **+{RENEW_DAYS} days** for **{RENEW_COST} invites**\n• `/upgrade` — you only pay the difference")], GOLD))
     P["info"] = ("Info", "ℹ️", "Bot and server info", page(
-        "ℹ️ Info — `/info ...`", "", [
-            ("Commands", "`ping` `about` `stats` `serverinfo` `userinfo` `avatar` `membercount` `time` `botinvite` `rules` `faq` `howto` `nodes`\n`/botinfo`")]))
+        "ℹ️ Information", "", [
+            ("Commands", ["info ping", "info about", "info stats", "info serverinfo", "info userinfo", "info avatar",
+                          "info membercount", "info time", "info botinvite", "info rules", "info faq", "info howto", "info nodes", "botinfo"])], 0x64748B))
     P["fun"] = ("Fun", "🎮", "Games and utilities", page(
-        "🎮 Fun — `/fun ...`", "", [
-            ("Games", "`coinflip` `dice` `eightball` `choose` `rps` `random` `joke` `quote` `fact` `poll`"),
-            ("Utilities", "`password` `uuid` `hash` `base64` `calc` `remind` `reverse`")]))
+        "🎮 Fun & utilities", "", [
+            ("🎲 Games", ["fun coinflip", "fun dice", "fun eightball", "fun choose", "fun rps", "fun random", "fun joke", "fun quote", "fun fact", "fun poll"]),
+            ("🔧 Utilities", ["fun password", "fun uuid", "fun hash", "fun base64", "fun calc", "fun remind", "fun reverse"])], PURPLE))
     if trial and not admin:
-        P["trial"] = ("Trial Staff", "🧪", "What you can do", page("🧪 Trial Staff", "", [("Allowed", TRIAL_CAN), ("Not allowed", TRIAL_CANNOT)]))
+        P["trial"] = ("Trial Staff", "🧪", "What you can do", page("🧪 Trial Staff", "", [("✅ Allowed", TRIAL_CAN), ("⛔ Not allowed", TRIAL_CANNOT)], GOLD))
     if admin:
-        P["admin"] = ("Admin", "🛠️", "Admin commands", page("🛠️ Admin", "", [
-            ("VPS", "`/admin_deploy` `/admin_start` `/admin_stop` `/admin_regen_sshx` `/admin_delete` `/admin_list` `/extend`"),
-            ("Invites", "`/add_invites` `/remove_invites`"),
-            ("Nodes & plans", "`/add_node` `/node_connect` `/edit_node` `/remove_node` `/nodes` `/ptero` `/edit_tier` `/add_plan` `/remove_plan`"),
-            ("Staff", "`/add_trial_staff` `/remove_trial_staff` `/list_trial_staff`"),
-            ("`/sys ...`", "`broadcast` `announce` `vps_search` `vps_info` `user_vps` `transfer` `block` `unblock` `blocked` "
-                           "`maintenance` `node_stats` `lxc_list` `lxc_setup` `lxc_detect` `errors` `sweep` `db_backup` `rename_node`")]))
+        P["admin"] = ("Admin", "🛠️", "Deploy, nodes, plans, system", page("🛠️ Admin", "Staff-only commands.", [
+            ("🚀 VPS", ["admin_deploy", "admin_start", "admin_stop", "admin_regen_sshx", "admin_delete", "admin_list", "extend"]),
+            ("🎟️ Invites", ["add_invites", "remove_invites"]),
+            ("🖧 Nodes & plans", ["add_node", "node_connect", "edit_node", "remove_node", "nodes", "ptero", "edit_tier", "add_plan", "remove_plan"]),
+            ("👥 Staff", ["add_trial_staff", "remove_trial_staff", "list_trial_staff"]),
+            ("⚙️ System (`/sys ...`)", ["sys broadcast", "sys announce", "sys vps_search", "sys vps_info", "sys user_vps", "sys transfer",
+                                        "sys block", "sys unblock", "sys blocked", "sys maintenance", "sys node_stats", "sys lxc_list",
+                                        "sys lxc_setup", "sys lxc_detect", "sys errors", "sys sweep", "sys db_backup", "sys rename_node"])], RED))
     if owner:
-        P["owner"] = ("Owner", "👑", "Owner commands", page("👑 Owner", "", [
-            ("Commands", "`/add_admin` `/remove_admin` `/list_admins` `/promote_staff` `/owner_stats` `/delete_user_vps` `/stop_all` `/reset_invites`\n"
-                         "`/sys lxc_setup` `/sys db_backup`")]))
+        P["owner"] = ("Owner", "👑", "Owner-only commands", page("👑 Owner", "", [
+            ("Commands", ["add_admin", "remove_admin", "list_admins", "promote_staff", "owner_stats", "delete_user_vps", "stop_all", "reset_invites"])], GOLD))
     return P
 
 
 class HelpSelect(discord.ui.Select):
-    def __init__(self, pages, owner_id):
+    def __init__(self, pages, owner_id, current="home"):
         self.pages, self.owner_id = pages, owner_id
-        opts = [discord.SelectOption(label=lbl, value=k, emoji=emo, description=desc[:100]) for k, (lbl, emo, desc, _e) in pages.items()]
-        super().__init__(placeholder="📚 Choose a help category", options=opts[:25])
+        opts = [discord.SelectOption(label=lbl, value=k, emoji=emo, description=desc[:100], default=(k == current))
+                for k, (lbl, emo, desc, _e) in pages.items()]
+        super().__init__(placeholder="📚 Choose a help category", options=opts[:25], row=0)
 
     async def callback(self, interaction: discord.Interaction):
-        if interaction.user.id != self.owner_id:
-            return await interaction.response.send_message("Run `/help` yourself to browse.", ephemeral=True)
-        await interaction.response.edit_message(embed=self.pages[self.values[0]][3], view=self.view)
+        await self.view.show(interaction, self.values[0])
 
 
 class HelpView(discord.ui.View):
     def __init__(self, pages, owner_id):
         super().__init__(timeout=300)
-        self.add_item(HelpSelect(pages, owner_id))
+        self.pages, self.owner_id, self.keys, self.cur, self.message = pages, owner_id, list(pages), "home", None
+        self._build()
+
+    def _build(self):
+        self.clear_items()
+        self.add_item(HelpSelect(self.pages, self.owner_id, self.cur))
+        i = self.keys.index(self.cur)
+        for label, key, style, dis, row in (
+                ("◀ Back", self.keys[(i - 1) % len(self.keys)], discord.ButtonStyle.secondary, False, 1),
+                ("🏠 Home", "home", discord.ButtonStyle.primary, self.cur == "home", 1),
+                ("Next ▶", self.keys[(i + 1) % len(self.keys)], discord.ButtonStyle.secondary, False, 1)):
+            b = discord.ui.Button(label=label, style=style, disabled=dis, row=row)
+            async def cb(interaction, _k=key):
+                await self.show(interaction, _k)
+            b.callback = cb
+            self.add_item(b)
+        close = discord.ui.Button(label="✖ Close", style=discord.ButtonStyle.danger, row=1)
+        async def close_cb(interaction):
+            self.stop()
+            await interaction.response.edit_message(view=None)
+        close.callback = close_cb
+        self.add_item(close)
+
+    async def show(self, interaction, key):
+        if interaction.user.id != self.owner_id:
+            return await interaction.response.send_message("Run `/help` yourself to browse.", ephemeral=True)
+        self.cur = key
+        self._build()
+        e = self.pages[key][3].copy()
+        e.set_footer(text=f"{BOT_NAME} • Page {self.keys.index(key) + 1}/{len(self.keys)} • {self.pages[key][0]}")
+        await interaction.response.edit_message(embed=e, view=self)
+
+    async def on_timeout(self):
+        try:
+            if self.message:
+                await self.message.edit(view=None)
+        except Exception:
+            pass
 
 
 @tree.command(name="help", description="Interactive help menu with every command")
 async def help_cmd(interaction: discord.Interaction):
     pages = _help_pages(is_admin(interaction), is_owner(interaction), is_trial_staff(interaction))
-    await interaction.response.send_message(embed=pages["home"][3], view=HelpView(pages, interaction.user.id), ephemeral=True)
+    view = HelpView(pages, interaction.user.id)
+    e = pages["home"][3].copy()
+    e.set_footer(text=f"{BOT_NAME} • Page 1/{len(pages)} • Home")
+    await interaction.response.send_message(embed=e, view=view, ephemeral=True)
+    try:
+        view.message = await interaction.original_response()
+    except Exception:
+        pass
 
 
 @tree.error

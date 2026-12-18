@@ -40,6 +40,18 @@ if ! $BIN storage list --format csv 2>/dev/null | grep -q .; then
   AV=$(df -BG --output=avail /var/lib | tail -1 | tr -dc '0-9'); SZ=$(( AV * 80 / 100 )); [ "$SZ" -gt 2000 ] && SZ=2000; [ "$SZ" -lt 10 ] && SZ=10
   $INIT --auto --storage-backend btrfs --storage-create-loop "$SZ" >/dev/null 2>&1 || $INIT --auto --storage-backend dir
 fi
+# Repair an already-initialised Incus/LXD that has no root disk / network in the default profile
+# (cause of: "Failed getting root disk: No root device could be found")
+if ! $BIN profile show default 2>/dev/null | grep -qE '^\s+root:\s*$'; then
+  POOL=$($BIN storage list --format csv 2>/dev/null | head -1 | cut -d, -f1)
+  if [ -z "$POOL" ]; then POOL=default; $BIN storage create "$POOL" dir >/dev/null 2>&1 || true; fi
+  $BIN profile device add default root disk path=/ pool="$POOL" >/dev/null 2>&1 || true
+fi
+if ! $BIN profile show default 2>/dev/null | grep -qE '^\s+type:\s*nic'; then
+  NET=$($BIN network list --format csv 2>/dev/null | awk -F, '$2=="bridge" && toupper($3)=="YES"{print $1; exit}')
+  if [ -z "$NET" ]; then [ "$BIN" = incus ] && NET=incusbr0 || NET=lxdbr0; $BIN network create "$NET" >/dev/null 2>&1 || true; fi
+  $BIN profile device add default eth0 nic network="$NET" name=eth0 >/dev/null 2>&1 || true
+fi
 # Docker on the host sets FORWARD to DROP -> let the LXC bridge through
 for BR in incusbr0 lxdbr0; do
   if ip link show "$BR" >/dev/null 2>&1 && command -v iptables >/dev/null 2>&1; then

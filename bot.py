@@ -1968,8 +1968,10 @@ async def _lxc_create(plan):
                    ("limits.processes", "4096")):
         await lx(nid, "config", "set", cid, f"{k}={val}")        # best effort
     if cid in VM_SSH:
-        await lx(nid, "config", "device", "add", cid, "sshport", "proxy",
-                 f"listen=tcp:0.0.0.0:{VM_SSH[cid]['ssh_port']}", "connect=tcp:127.0.0.1:22")
+        rc, dout = await lx(nid, "config", "device", "add", cid, "sshport", "proxy",
+                            f"listen=tcp:0.0.0.0:{VM_SSH[cid]['ssh_port']}", "connect=tcp:127.0.0.1:22")
+        if rc != 0:
+            print("sshport device add failed:", dout)
     rc, out = await lx(nid, "start", cid, timeout=180)
     if rc != 0:
         _, log = await lx(nid, "info", cid, "--show-log")
@@ -1978,9 +1980,51 @@ async def _lxc_create(plan):
         return None, f"{out}\n{log}"[-1500:]
     if await _lxc_wait_ready(nid, cid, 40):
         await _lxc_post_boot(nid, cid)
+        if cid in VM_SSH:
+            serr = await _lxc_ensure_ssh(nid, cid)
+            if serr:
+                VM_NOTES[cid] = (VM_NOTES.get(cid, "") + " " + serr).strip()
     else:
         VM_NOTES[cid] = "VPS started but did not answer yet - give it a minute."
     return cid, None
+
+
+async def _lxc_ensure_ssh(nid, cid):
+    """Make sure the host SSH port is really forwarded into the LXC VPS (fixes 'connection refused').
+    Re-adds the proxy device if missing/wrong, starts sshd inside, and returns an error string or None."""
+    try:
+        v = load()["vps"].get(cid) or {}
+        port = int(v.get("ssh_port") or (VM_SSH.get(cid) or {}).get("ssh_port") or 0)
+    except Exception:
+        port = 0
+    if not port:
+        return None
+    rc, out = await lx(nid, "config", "device", "show", cid, timeout=40)
+    want = f"listen: tcp:0.0.0.0:{port}"
+    if rc != 0 or "sshport" not in out or want not in out:
+        await lx(nid, "config", "device", "remove", cid, "sshport", timeout=40)   # ok if it does not exist
+        rc, out = await lx(nid, "config", "device", "add", cid, "sshport", "proxy",
+                           f"listen=tcp:0.0.0.0:{port}", "connect=tcp:127.0.0.1:22", timeout=60)
+        if rc != 0:
+            return f"SSH port {port} could not be forwarded: {out[:300]}"
+    # sshd inside the VPS (installs it if the image lacks it)
+    await lxx(nid, cid,
+              "mkdir -p /run/sshd; "
+              "command -v sshd >/dev/null 2>&1 || [ -x /usr/sbin/sshd ] || "
+              "(apt-get update -qq >/dev/null 2>&1; DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openssh-server >/dev/null 2>&1); "
+              "mkdir -p /etc/ssh/sshd_config.d; "
+              "printf 'PermitRootLogin yes\\nPasswordAuthentication yes\\n' > /etc/ssh/sshd_config.d/99-root.conf; "
+              "(systemctl enable --now ssh || systemctl enable --now sshd || service ssh start) >/dev/null 2>&1; "
+              "pgrep -x sshd >/dev/null || /usr/sbin/sshd",
+              timeout=120)
+    pw = (load()["vps"].get(cid) or {}).get("ssh_pass") or (VM_SSH.get(cid) or {}).get("ssh_pass")
+    if pw:
+        await lxx(nid, cid, f"echo root:{pw} | chpasswd", timeout=30)
+    # verify the host really listens now
+    rc, out = await dsh(nid, "bash", "-c", f"ss -ltnH 2>/dev/null | grep -E ':{port}\\s' || true", timeout=30)
+    if str(port) not in (out or ""):
+        return f"SSH port {port} is still not listening on the host (firewall/port in use?)."
+    return None
 
 
 async def _lxc_state(nid, cid):
@@ -2017,6 +2061,8 @@ async def _lxc_resize(cid, v, tier):
 async def _lxc_vm_start(cid):
     nid = _nid_of(cid)
     await lx(nid, "start", cid, timeout=180)       # "already running" is fine
+    if (load()["vps"].get(cid) or {}).get("ssh_port") and await _lxc_wait_ready(nid, cid, 30):
+        await _lxc_ensure_ssh(nid, cid)
     if ports_of(load()["vps"].get(cid) or {}):
         await _pf_rebuild(nid)
     db = load()
@@ -2041,6 +2087,8 @@ async def _lxc_vm_restart(cid):
     rc, _out = await lx(nid, "restart", cid, "--force", timeout=180)
     if rc != 0:
         await lx(nid, "start", cid, timeout=180)
+    if (load()["vps"].get(cid) or {}).get("ssh_port") and await _lxc_wait_ready(nid, cid, 30):
+        await _lxc_ensure_ssh(nid, cid)
     if ports_of(load()["vps"].get(cid) or {}):
         await _pf_rebuild(nid)
     db = load()
@@ -3218,8 +3266,18 @@ async def ssh_info(interaction: discord.Interaction, container_id: str):
     if not v.get("ssh_port"):
         return await interaction.response.send_message(
             "❌ This VPS has no SSH access (admin did not deploy with `ssh_access` ON).", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    serr = None
+    try:
+        if _is_lxc(container_id):   # repair the SSH port forward before handing out the details
+            serr = await _lxc_ensure_ssh(_nid_of(container_id), container_id)
+    except Exception as ex:
+        serr = str(ex)[:200]
     ok = await dm_ssh(interaction.user, container_id)
-    await interaction.response.send_message("🔒 SSH details sent to DM." if ok else LOCK_FAIL, ephemeral=True)
+    msg = "🔒 SSH details sent to DM." if ok else LOCK_FAIL
+    if serr:
+        msg += f"\n⚠️ {serr}"
+    await interaction.followup.send(msg, ephemeral=True)
 
 
 @tree.command(name="stop", description="Stop the VPS")

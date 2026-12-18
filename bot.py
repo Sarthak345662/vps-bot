@@ -5200,7 +5200,7 @@ async def _live_usage(cid, v):
                 f"🟪 **Memory** ┃ `{used} / {total} MB`\n{_meter(mp)}\n"
                 f"💿 **Disk** ┃ `{du} / {dt}`\n{_meter(float(dp.rstrip('%')))}")
     except (KeyError, IndexError, ValueError):
-        return "Usage abhi available nahi hai."
+        return "Usage is not available right now."
 
 
 _BOOT_STEPS = ("Connecting to node...", "Reading container state...", "Loading live usage...")
@@ -5307,7 +5307,7 @@ def _port_of(text):
 async def _tunnel(interaction, cid, kind, text):
     port = _port_of(text)
     if port is None:
-        return await interaction.response.send_message("❌ Port 1-65535 hona chahiye.", ephemeral=True)
+        return await interaction.response.send_message("❌ Port must be between 1 and 65535.", ephemeral=True)
     if await _need_vps(interaction, cid) is None:
         return
     log = f"/tmp/{kind}-{port}.log"
@@ -5324,8 +5324,8 @@ async def _tunnel(interaction, cid, kind, text):
               f"nohup {run} > {log} 2>&1 < /dev/null &\nsleep 12; cat {log}")
     rc, out = await vps_exec(cid, script, 150)
     m = re.search(pat, out)
-    msg = (f"🌍 **{kind.title()}** tunnel (port {port}): {m.group(0)}\n⚠️ Ye link public hai, jise milega wo khol sakta hai."
-           if m else f"❌ Tunnel link nahi mila:\n{_codeblock(out, 800)}")
+    msg = (f"🌍 **{kind.title()}** tunnel (port {port}): {m.group(0)}\n⚠️ This link is public - anyone who has it can open it."
+           if m else f"❌ Tunnel link not found:\n{_codeblock(out, 800)}")
     await interaction.followup.send(msg, ephemeral=True)
 
 
@@ -5431,7 +5431,7 @@ class ManageView(discord.ui.View):
             return
         rc, out = await vps_exec(self.cid, "ip -brief addr 2>/dev/null || hostname -I", 30)
         await i.followup.send(f"🌐 Shared IPv4: `{_port_share_ip(v)}`\n{_codeblock(out, 800)}"
-                              f"{ports_text(v)[:800] if ports_of(v) else 'Koi port forward nahi hai.'}", ephemeral=True)
+                              f"{ports_text(v)[:800] if ports_of(v) else 'No ports are forwarded.'}", ephemeral=True)
 
     @discord.ui.button(label="Backup", emoji="🗄️", style=discord.ButtonStyle.success, row=1)
     async def b_backup(self, i, b):
@@ -5444,7 +5444,7 @@ class ManageView(discord.ui.View):
             return
         pw = v.get("ssh_pass")
         await i.response.send_message(f"🔑 root password: ||{pw}||" if pw else
-                                      "Saved password nahi hai. **Change Password** se naya set karein.", ephemeral=True)
+                                      "No saved password. Set a new one with **Change Password**.", ephemeral=True)
 
     @discord.ui.button(label="Change Password", emoji="🔏", style=discord.ButtonStyle.primary, row=1)
     async def b_chpass(self, i, b):
@@ -5461,9 +5461,9 @@ class ManageView(discord.ui.View):
                 if cid in db["vps"]:
                     db["vps"][cid]["ssh_pass"] = pw
                     save(db)
-            await x.followup.send("✅ Password badal gaya." if rc == 0 else _codeblock(out, 500), ephemeral=True)
+            await x.followup.send("✅ Password changed." if rc == 0 else _codeblock(out, 500), ephemeral=True)
 
-        await self._ask(i, "Change Password", "Naya root password", done, max_length=64)
+        await self._ask(i, "Change Password", "New root password", done, max_length=64)
 
     @discord.ui.button(label="File Manager", emoji="📒", style=discord.ButtonStyle.primary, row=1)
     async def b_files(self, i, b):
@@ -5501,10 +5501,10 @@ class ManageView(discord.ui.View):
 
         async def done(x, t):
             if _port_of(t) is None:
-                return await x.response.send_message("❌ Port 1-65535 hona chahiye.", ephemeral=True)
+                return await x.response.send_message("❌ Port must be between 1 and 65535.", ephemeral=True)
             await port_add.callback(x, cid, int(t))
 
-        await self._ask(i, "Add port", "VPS ke andar ka port", done, placeholder="25565", max_length=5)
+        await self._ask(i, "Add port", "Port inside the VPS", done, placeholder="25565", max_length=5)
 
     # row 3
     @discord.ui.button(label="Health", emoji="🩺", style=discord.ButtonStyle.success, row=3)

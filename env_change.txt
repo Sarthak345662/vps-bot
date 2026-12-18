@@ -1,8 +1,8 @@
-Naya install: install.sh khud sab pooch lega (bot name, status text, speed, hostname, picture).
-Purana .env: install.sh update chalao, "Change look now?" me y bolo. Ya .env me ye lines edit karo:
+New install: install.sh asks for everything (bot name, status text, speed, hostname, picture).
+Existing .env: run install.sh update and answer y to "Change look now?", or edit these lines:
 BOT_NAME=...
 PRESENCE_CLOUD_TEXT=Sarthak Cloud
 PRESENCE_ROTATE=20
 VPS_HOSTNAME=sarthak
-BOT_IMAGE_URL=
-Phir: sarthak-vps-bot restart
+BOT_IMAGE_URL=   (PNG, JPG or GIF direct link)
+Then: sarthak-vps-bot restart

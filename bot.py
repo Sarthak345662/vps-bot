@@ -2365,10 +2365,12 @@ async def _heal_all_ssh():
         return
     for cid, v in items:
         try:
-            if not v.get("ssh_port"):
-                continue
             nid = v.get("node_id")
             if not await vm_running(cid):
+                continue
+            if _is_lxc(cid) or (_docker_on(nid) and not await _ptero_container(nid, cid)):
+                await _install_menu(cid)   # also removes the old login banner
+            if not v.get("ssh_port"):
                 continue
             if _is_lxc(cid):
                 err = await _lxc_ensure_ssh(nid, cid)
@@ -2586,9 +2588,9 @@ async def _install_menu(cid):
     nid = _nid_of(cid)
     script = VPS_MENU.replace("__BRAND__", shlex.quote(BOT_NAME))
     b64 = base64.b64encode(script.encode()).decode()
+    # No login banner any more: only the plain root prompt. The `vps` command stays available (optional).
     cmd = (f"echo {b64} | base64 -d > /usr/local/bin/vps && chmod 755 /usr/local/bin/vps; "
-           "grep -q 'vps banner' /root/.bashrc 2>/dev/null || "
-           "echo '[[ $- == *i* ]] && /usr/local/bin/vps banner' >> /root/.bashrc")
+           "sed -i '/vps banner/d' /root/.bashrc /etc/bash.bashrc /etc/profile 2>/dev/null; true")
     try:
         if _is_lxc(cid):
             await lxx(nid, cid, cmd)

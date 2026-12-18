@@ -1972,6 +1972,7 @@ async def _lxc_create(plan):
                             f"listen=tcp:0.0.0.0:{VM_SSH[cid]['ssh_port']}", "connect=tcp:127.0.0.1:22")
         if rc != 0:
             print("sshport device add failed:", dout)
+    await _lxc_apply_limits(nid, cid, plan["ram"], plan["cpus"], plan.get("disk"))   # host files + raw.lxc (VPS not running yet)
     rc, out = await lx(nid, "start", cid, timeout=180)
     if rc != 0:
         _, log = await lx(nid, "info", cid, "--show-log")
@@ -1980,6 +1981,7 @@ async def _lxc_create(plan):
         return None, f"{out}\n{log}"[-1500:]
     if await _lxc_wait_ready(nid, cid, 40):
         await _lxc_post_boot(nid, cid)
+        await _lxc_apply_limits(nid, cid, plan["ram"], plan["cpus"], plan.get("disk"))
         if cid in VM_SSH:
             serr = await _lxc_ensure_ssh(nid, cid)
             if serr:
@@ -2027,6 +2029,73 @@ async def _lxc_ensure_ssh(nid, cid):
     return None
 
 
+async def _lxc_apply_limits(nid, cid, ram, cpus, disk):
+    """Inside an LXC VPS, free / neofetch / htop / nproc / df show the PLAN (RAM, CPU cores, disk), not the host.
+    - /proc/meminfo + /proc/cpuinfo: bind-mounted from files on the node (lxc.mount.entry in raw.lxc -> every boot;
+      live-mounted right now too if the VPS is running). Uses lxcfs for meminfo when the node has it (live usage).
+    - df + nproc: small wrapper scripts in /usr/local/bin inside the VPS (take effect immediately)."""
+    import math
+    try:
+        m = re.fullmatch(r"(\d+(?:\.\d+)?)([mgt])", str(ram).strip().lower())
+        mult = {"m": 1024, "g": 1024 ** 2, "t": 1024 ** 3}
+        total = int(float(m.group(1)) * mult[m.group(2)])   # kB
+        n = max(1, math.ceil(float(cpus)))
+    except Exception:
+        return
+    d = _fake_dir(cid, nid)
+    used = min(150 * 1024, total // 4)
+    free = total - used
+    rows = [("MemTotal", total), ("MemFree", free), ("MemAvailable", free), ("Buffers", 0), ("Cached", 0),
+            ("SwapCached", 0), ("Active", used), ("Inactive", 0), ("SwapTotal", 0), ("SwapFree", 0),
+            ("Dirty", 0), ("Shmem", 0), ("SReclaimable", 0)]
+    try:
+        await put_file(nid, f"{d}/meminfo", "".join(f"{k + ':':<16}{v:>10} kB\n" for k, v in rows))
+        rc, cpu_txt = await dsh(nid, "cat", "/proc/cpuinfo")
+        blocks = [b for b in (cpu_txt or "").split("\n\n") if b.strip()]
+        out = [re.sub(r"(?m)^processor\s*:.*$", f"processor\t: {i}", b) for i, b in enumerate(blocks[:n])]
+        if out:
+            await put_file(nid, f"{d}/cpuinfo", "\n\n".join(out) + "\n\n")
+        # persistent: mount the files on every boot of the VPS
+        mem_src = f"{d}/meminfo"
+        for lx_dir in ("/var/lib/lxcfs/proc/meminfo", "/var/lib/incus-lxcfs/proc/meminfo"):
+            rc2, _ = await dsh(nid, "test", "-r", lx_dir)
+            if rc2 == 0:
+                mem_src = lx_dir
+                break
+        entries = [f"lxc.mount.entry = {mem_src} proc/meminfo none bind,ro,create=file 0 0"]
+        if out:
+            entries.append(f"lxc.mount.entry = {d}/cpuinfo proc/cpuinfo none bind,ro,create=file 0 0")
+        want = "\n".join(entries)
+        rc3, cur = await lx(nid, "config", "get", cid, "raw.lxc")
+        if rc3 != 0 or (cur or "").strip() != want.strip():
+            await lx(nid, "config", "set", cid, f"raw.lxc={want}")
+    except Exception as ex:
+        print(f"lxc limits (host files) failed {cid}: {ex}")
+        return
+    if not await _lxc_state(nid, cid):
+        return
+    # running now: df / nproc wrappers + live mounts (no restart needed)
+    try:
+        df_script = _fake_df_script(disk)
+        np_script = f"#!/bin/sh\necho {n}\n"
+        sh = ["mkdir -p /run/sarthak /usr/local/bin"]
+        for name, body in (("df", df_script), ("nproc", np_script)):
+            if body:
+                b64 = base64.b64encode(body.encode()).decode()
+                sh.append(f"echo {b64} | base64 -d > /usr/local/bin/{name} && chmod 755 /usr/local/bin/{name}")
+        await lxx(nid, cid, "; ".join(sh), timeout=60)
+        await lx(nid, "file", "push", f"{d}/meminfo", f"{cid}/run/sarthak/meminfo", timeout=60)
+        cmd = (f"[ \"$(awk '/MemTotal/{{print $2}}' /proc/meminfo)\" = \"{total}\" ] || "
+               "{ umount /proc/meminfo 2>/dev/null; mount --bind /run/sarthak/meminfo /proc/meminfo 2>/dev/null; }")
+        if out:
+            await lx(nid, "file", "push", f"{d}/cpuinfo", f"{cid}/run/sarthak/cpuinfo", timeout=60)
+            cmd += (f"; [ \"$(grep -c ^processor /proc/cpuinfo)\" = \"{len(out)}\" ] || "
+                    "{ umount /proc/cpuinfo 2>/dev/null; mount --bind /run/sarthak/cpuinfo /proc/cpuinfo 2>/dev/null; }")
+        await lxx(nid, cid, cmd + "; true", timeout=60)
+    except Exception as ex:
+        print(f"lxc limits (live) failed {cid}: {ex}")
+
+
 async def _lxc_state(nid, cid):
     rc, out = await lx(nid, "list", f"^{cid}$", "-c", "s", "--format", "csv", timeout=40)
     return rc == 0 and "RUNNING" in out.upper()
@@ -2055,12 +2124,16 @@ async def _lxc_resize(cid, v, tier):
     rc, _out = await lx(nid, "config", "device", "set", cid, "root", f"size={sz}")
     if rc != 0:
         await lx(nid, "config", "device", "override", cid, "root", f"size={sz}")   # label-only pools may refuse
+    await _lxc_apply_limits(nid, cid, tier["ram"], tier["cpus"], tier["disk"])
     return None
 
 
 async def _lxc_vm_start(cid):
     nid = _nid_of(cid)
     await lx(nid, "start", cid, timeout=180)       # "already running" is fine
+    _v = load()["vps"].get(cid) or {}
+    if _v.get("ram") and await _lxc_wait_ready(nid, cid, 30):
+        await _lxc_apply_limits(nid, cid, _v["ram"], _v.get("cpus") or 1, _v.get("disk"))
     if (load()["vps"].get(cid) or {}).get("ssh_port") and await _lxc_wait_ready(nid, cid, 30):
         await _lxc_ensure_ssh(nid, cid)
     if ports_of(load()["vps"].get(cid) or {}):
@@ -2087,6 +2160,9 @@ async def _lxc_vm_restart(cid):
     rc, _out = await lx(nid, "restart", cid, "--force", timeout=180)
     if rc != 0:
         await lx(nid, "start", cid, timeout=180)
+    _v = load()["vps"].get(cid) or {}
+    if _v.get("ram") and await _lxc_wait_ready(nid, cid, 30):
+        await _lxc_apply_limits(nid, cid, _v["ram"], _v.get("cpus") or 1, _v.get("disk"))
     if (load()["vps"].get(cid) or {}).get("ssh_port") and await _lxc_wait_ready(nid, cid, 30):
         await _lxc_ensure_ssh(nid, cid)
     if ports_of(load()["vps"].get(cid) or {}):
@@ -2370,6 +2446,8 @@ async def _heal_all_ssh():
                 continue
             if _is_lxc(cid) or (_docker_on(nid) and not await _ptero_container(nid, cid)):
                 await _install_menu(cid)   # also removes the old login banner
+            if _is_lxc(cid) and v.get("ram"):
+                await _lxc_apply_limits(nid, cid, v["ram"], v.get("cpus") or 1, v.get("disk"))
             if not v.get("ssh_port"):
                 continue
             if _is_lxc(cid):

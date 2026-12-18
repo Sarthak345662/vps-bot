@@ -2276,6 +2276,124 @@ async def _ptero_container(nid, cid):
     return rc == 0 and out.strip().lower() == "pterodactyl"
 
 
+async def _docker_ensure_ssh(nid, cid):
+    """Docker VPS: make sure sshd runs inside AND the SSH port reaches it (fixes 'connection refused')."""
+    v = load()["vps"].get(cid) or {}
+    try:
+        port = int(v.get("ssh_port") or 0)
+    except Exception:
+        port = 0
+    if not port:
+        return None
+    pw = v.get("ssh_pass") or (VM_SSH.get(cid) or {}).get("ssh_pass")
+    # 1) sshd inside the container
+    script = (
+        "mkdir -p /run/sshd /etc/ssh/sshd_config.d; "
+        "command -v sshd >/dev/null 2>&1 || [ -x /usr/sbin/sshd ] || "
+        "(apt-get update -qq >/dev/null 2>&1; DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openssh-server >/dev/null 2>&1); "
+        "printf 'PermitRootLogin yes\\nPasswordAuthentication yes\\n' > /etc/ssh/sshd_config.d/99-root.conf; "
+        "grep -q '^PermitRootLogin yes' /etc/ssh/sshd_config || echo 'PermitRootLogin yes' >> /etc/ssh/sshd_config; "
+        "grep -q '^PasswordAuthentication yes' /etc/ssh/sshd_config || echo 'PasswordAuthentication yes' >> /etc/ssh/sshd_config; "
+        + (f"echo root:{pw} | chpasswd; " if pw else "")
+        + "pgrep -x sshd >/dev/null || (systemctl start ssh >/dev/null 2>&1 || systemctl start sshd >/dev/null 2>&1 || /usr/sbin/sshd); "
+        "sleep 1; pgrep -x sshd >/dev/null")
+    rc, out = await dsh(nid, "docker", "exec", cid, "bash", "-c", script, timeout=150)
+    if rc != 0:
+        return "sshd could not be started inside this VPS: " + (out or "")[:200]
+    # 2) is the host port published to this container?
+    rc, out = await dsh(nid, "docker", "port", cid, "22/tcp", timeout=30)
+    if rc != 0 or str(port) not in (out or ""):
+        # container was created without -p: forward with iptables (same system as /port forwards)
+        db = load()
+        rec = db["vps"].get(cid)
+        if rec is not None:
+            pl = rec.setdefault("ports", [])
+            if not any(isinstance(x, dict) and str(x.get("host")) == str(port) for x in pl):
+                pl.append({"host": port, "container": 22, "proto": "tcp", "label": "ssh"})
+                save(db)
+        ok, err = await _pf_rebuild(nid)
+        if not ok:
+            return f"SSH port {port} is not published and the iptables forward failed: {err}"
+    return None
+
+
+async def _host_prep(nid):
+    """Idempotent host setup, runs on every bot start (any host: Docker, LXC/Incus, KVM VPS...).
+    IP forwarding, kernel modules, firewall (iptables / ufw / firewalld) for the SSH + game port ranges,
+    and makes sure docker / incus daemons are running."""
+    lo, hi = SSH_PORT_MIN, 39999
+    script = f"""
+sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1; echo 'net.ipv4.ip_forward=1' > /etc/sysctl.d/99-sarthak.conf 2>/dev/null
+modprobe overlay >/dev/null 2>&1; modprobe br_netfilter >/dev/null 2>&1
+command -v docker >/dev/null 2>&1 && (systemctl is-active --quiet docker || systemctl start docker >/dev/null 2>&1)
+(command -v incus >/dev/null 2>&1 && (systemctl is-active --quiet incus || systemctl start incus >/dev/null 2>&1)) || true
+(command -v lxd >/dev/null 2>&1 && (systemctl is-active --quiet snap.lxd.daemon 2>/dev/null || snap start lxd >/dev/null 2>&1)) || true
+if command -v iptables >/dev/null 2>&1; then
+  IPT='iptables -w'; $IPT -L -n >/dev/null 2>&1 || IPT='sudo -n iptables -w'
+  $IPT -N SARTHAK-IN 2>/dev/null || true
+  $IPT -F SARTHAK-IN
+  $IPT -A SARTHAK-IN -p tcp --dport {lo}:{hi} -j ACCEPT
+  $IPT -A SARTHAK-IN -p udp --dport 30000:{hi} -j ACCEPT
+  $IPT -C INPUT -j SARTHAK-IN 2>/dev/null || $IPT -I INPUT 1 -j SARTHAK-IN
+  $IPT -N DOCKER-USER 2>/dev/null || true
+  for BR in incusbr0 lxdbr0; do
+    if ip link show "$BR" >/dev/null 2>&1; then
+      $IPT -C DOCKER-USER -i "$BR" -j ACCEPT 2>/dev/null || $IPT -I DOCKER-USER -i "$BR" -j ACCEPT
+      $IPT -C DOCKER-USER -o "$BR" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || $IPT -I DOCKER-USER -o "$BR" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+    fi
+  done
+fi
+if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q 'Status: active'; then
+  ufw allow {lo}:{hi}/tcp >/dev/null 2>&1; ufw allow 30000:{hi}/udp >/dev/null 2>&1
+fi
+if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+  firewall-cmd --permanent --add-port={lo}-{hi}/tcp >/dev/null 2>&1; firewall-cmd --permanent --add-port=30000-{hi}/udp >/dev/null 2>&1; firewall-cmd --reload >/dev/null 2>&1
+fi
+true
+"""
+    try:
+        await dsh(nid, "bash", "-c", script, timeout=90)
+    except Exception as ex:
+        print(f"host prep failed ({nid}): {ex}")
+
+
+async def _heal_all_ssh():
+    """Repair SSH access (sshd + port forward) of every running VPS, whatever engine it uses."""
+    try:
+        items = list(load()["vps"].items())
+    except Exception:
+        return
+    for cid, v in items:
+        try:
+            if not v.get("ssh_port"):
+                continue
+            nid = v.get("node_id")
+            if not await vm_running(cid):
+                continue
+            if _is_lxc(cid):
+                err = await _lxc_ensure_ssh(nid, cid)
+            elif _docker_on(nid):
+                if await _ptero_container(nid, cid):
+                    continue
+                err = await _docker_ensure_ssh(nid, cid)
+            else:
+                continue
+            if err:
+                print(f"ssh heal {cid}: {err}")
+        except Exception as ex:
+            print(f"ssh heal failed ({cid}): {ex}")
+
+
+async def _startup_host_care():
+    try:
+        nids = [None] + [n["id"] for n in load()["nodes"].values() if n.get("type") == "ssh"]
+        for nid in nids:
+            await _host_prep(nid)
+        await _heal_all_ssh()
+    except Exception as ex:
+        print("startup host care failed:", ex)
+
+
 async def vm_start(cid):
     if _is_lxc(cid):
         return await _lxc_vm_start(cid)
@@ -2284,6 +2402,8 @@ async def vm_start(cid):
         if await _ptero_container(nid, cid):
             return
         await dsh(nid, "docker", "start", cid)
+        if (load()["vps"].get(cid) or {}).get("ssh_port"):
+            await _docker_ensure_ssh(nid, cid)
     # Container IP may change on start -> re-apply port forwards.
     if ports_of(load()["vps"].get(cid) or {}):
         await _pf_rebuild(nid)
@@ -2324,6 +2444,8 @@ async def vm_restart(cid):
         if await _ptero_container(nid, cid):
             return
         await dsh(nid, "docker", "restart", cid)
+        if (load()["vps"].get(cid) or {}).get("ssh_port"):
+            await _docker_ensure_ssh(nid, cid)
     else:
         await asyncio.to_thread(_kill, cid)
     # Container IP may change on restart -> re-apply port forwards.
@@ -2807,6 +2929,7 @@ async def on_ready():
         pass
     _bg(emoji_sync())
     _bg(_lxc_redetect_all())
+    _bg(_startup_host_care())
     await _refresh_presence(force=True)
     _start_presence_loop()
     _start_pending_watcher()
@@ -3271,6 +3394,8 @@ async def ssh_info(interaction: discord.Interaction, container_id: str):
     try:
         if _is_lxc(container_id):   # repair the SSH port forward before handing out the details
             serr = await _lxc_ensure_ssh(_nid_of(container_id), container_id)
+        elif _docker_on(_nid_of(container_id)):
+            serr = await _docker_ensure_ssh(_nid_of(container_id), container_id)
     except Exception as ex:
         serr = str(ex)[:200]
     ok = await dm_ssh(interaction.user, container_id)

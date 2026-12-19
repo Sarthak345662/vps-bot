@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import json
 import os
 import re
@@ -8,6 +9,7 @@ import shutil
 import sys
 import time
 import traceback
+import types
 
 import discord
 from discord import app_commands
@@ -51,7 +53,11 @@ PORT_MAX = int(os.getenv("PORT_MAX", "39999"))
 MAX_PORTS_USER = int(os.getenv("MAX_PORTS_USER", "5"))
 # Shared IPv4: the public IP users connect to (node IP for remote nodes, else bot's own IP).
 SHARED_IPV4 = os.getenv("SHARED_IPV4", "").strip()
-SYSTEMD = os.getenv("SYSTEMD", "").strip().lower()   # "" = off, "1" = systemd, "priv" = privileged systemd
+SYSTEMD = os.getenv("SYSTEMD", "").strip().lower()   # default ON: "1" = systemd, "priv" = privileged systemd, "0"/"off" = old sleep mode
+if SYSTEMD in ("", "auto"):
+    SYSTEMD = "1"
+elif SYSTEMD in ("0", "off", "false", "no", "none"):
+    SYSTEMD = ""
 if SYSTEMD:
     BASE_IMAGE = "sarthak-vps-base-systemd:latest"
 MAX_PER_USER = 1              # max VPS per normal user
@@ -67,6 +73,18 @@ OWNER_IDS = {int(x) for x in os.getenv("OWNER_IDS", "").split(",") if x.strip()}
 # GUILD_ID: slash commands load INSTANTLY in that server (global sync can take up to 1 hour).
 # set GUILD_ID=123456789012345678 in .env. 0 = old global sync.
 GUILD_ID = int(os.getenv("GUILD_ID", "0") or 0)
+# PREFIX: text-command prefix(es), comma separated (e!,.,sarthak!). Unset = "e!", empty = off. Every slash command works with it.
+def _parse_prefixes(raw):
+    out = []
+    for p in re.split(r"[,\s]+", raw or ""):
+        p = p.strip().strip('"').strip("'")
+        if p and p not in out:
+            out.append(p)
+    return sorted(out, key=len, reverse=True)
+
+
+_PFX_RAW = os.getenv("PREFIX")
+PREFIXES = _parse_prefixes("e!" if _PFX_RAW is None else _PFX_RAW)
 # CLEAR_GLOBAL=1 -> after guild sync, remove global commands (avoid duplicates).
 CLEAR_GLOBAL = os.getenv("CLEAR_GLOBAL", "").strip().lower() in ("1", "true", "yes", "on")
 DB_FILE = "vps_db.json"
@@ -341,6 +359,7 @@ class VpsBot(discord.Client):
                 print("👑 OWNER_IDS was not in .env - using Discord app owner:", ids)
             except Exception as ex:
                 print("owner lookup fail:", ex)
+        _pfx_snapshot()
         # ---- Slash command sync ----
         # If GUILD_ID is set, commands appear instantly in that server.
         # Otherwise global sync (Discord can take up to 1 hour).
@@ -1650,11 +1669,12 @@ def _init_cmd():
     return ["sleep", "infinity"]
 
 
-def _systemd_args():
-    if not SYSTEMD:
+def _systemd_args(mode=None):
+    mode = mode or SYSTEMD
+    if not mode:
         return []
     common = ["--stop-signal", "SIGRTMIN+3", "--tmpfs", "/run", "--tmpfs", "/run/lock", "--tmpfs", "/tmp"]
-    if SYSTEMD == "priv":
+    if mode == "priv":
         return common + ["--privileged", "--cgroupns=host"]
     return common + ["--cgroupns=host", "-v", "/sys/fs/cgroup:/sys/fs/cgroup:rw"]
 
@@ -1678,6 +1698,19 @@ def _dind_init(default):
     return ["/sbin/init"] if DOCKER_IN_VPS else default
 
 
+async def _systemd_alive(nid, cid):
+    """True once PID 1 inside the container is systemd (a plain `sleep` VPS gives systemctl / service errors)."""
+    for _ in range(8):
+        await asyncio.sleep(2)
+        rc, out = await dsh(nid, "docker", "inspect", "-f", "{{.State.Running}}", cid)
+        if rc != 0 or "true" not in (out or ""):
+            return False
+        rc, out = await dsh(nid, "docker", "exec", cid, "cat", "/proc/1/comm")
+        if rc == 0 and "systemd" in (out or ""):
+            return True
+    return False
+
+
 async def _docker_create(plan):
     nid = plan.get("node_id")
     err = await _docker_ensure_base_image(plan.get("os"), nid)
@@ -1685,7 +1718,7 @@ async def _docker_create(plan):
         return None, f"Base image build fail:\n{err}"
     cid = plan.get("cid") or secrets.token_hex(6)
     ssh = await _ssh_args(cid, plan, nid)
-    extra = [] if DOCKER_IN_VPS else (_systemd_args() + await _fake_proc_args(cid, plan, nid))
+    extra = [] if DOCKER_IN_VPS else (_systemd_args("priv" if plan.get("_sd_priv") else None) + await _fake_proc_args(cid, plan, nid))
     base = ["docker", "run", "-d", "--name", cid,
             "--label", "sarthak.vps=1",
             "--hostname", VPS_HOSTNAME, "-w", "/root", "-u", "0:0",
@@ -1705,6 +1738,15 @@ async def _docker_create(plan):
     if rc != 0:
         _drop_ssh(cid, nid)   # release reserved port
         return None, out[:1500]
+    if SYSTEMD and not DOCKER_IN_VPS and not await _systemd_alive(nid, cid):
+        if SYSTEMD != "priv" and not plan.get("_sd_priv"):
+            print(f"⚠️ {cid}: systemd did not boot in normal mode - recreating with privileged systemd")
+            await dsh(nid, "docker", "rm", "-f", cid)
+            _drop_ssh(cid, nid)
+            plan["_sd_priv"] = True
+            plan["cid"] = cid
+            return await _docker_create(plan)
+        print(f"⚠️ {cid}: systemd is not running inside the VPS (host/kernel may not allow it)")
     if SSH_ACCESS and cid in VM_SSH:
         pw = VM_SSH[cid]["ssh_pass"]
         await dsh(nid, "docker", "exec", cid, "bash", "-c",
@@ -3034,11 +3076,317 @@ async def on_ready():
         print(f"uptime resume failed: {ex}")
 
 
+# =====================================================
+#   TEXT PREFIX COMMANDS  (e!claim, e!vps info, .list ...)
+#   Every slash command also works with your own prefix(es): set PREFIX in .env
+#   (comma separated, e.g. PREFIX=e!,.,sarthak!   -  empty = off).  Mentioning the bot works too.
+# =====================================================
+_PFX_CMDS = {}
+
+
+class _PfxUsage(Exception):
+    pass
+
+
+def _pfx_build(items):
+    out = {}
+    for c in items:
+        if isinstance(c, app_commands.Group):
+            out[c.name.lower()] = _pfx_build(c.commands)
+        elif isinstance(c, app_commands.Command):
+            out[c.name.lower()] = c
+    return out
+
+
+def _pfx_snapshot():
+    """Remember every slash command (taken before CLEAR_GLOBAL can empty the tree)."""
+    try:
+        _PFX_CMDS.clear()
+        _PFX_CMDS.update(_pfx_build(tree.get_commands()))
+        if PREFIXES:
+            print(f"⌨️ Prefix commands ON: {', '.join(PREFIXES)}  ({len(_PFX_CMDS)} top-level commands, e.g. {PREFIXES[0]}help)")
+        else:
+            print("⌨️ Prefix commands are OFF (PREFIX is empty in .env).")
+    except Exception as ex:
+        print("prefix snapshot failed:", ex)
+
+
+def _pfx_next(s):
+    s = s.lstrip()
+    if not s:
+        return "", ""
+    if s[0] in "\"“":
+        end = s.find("”" if s[0] == "“" else '"', 1)
+        if end > 0:
+            return s[1:end], s[end + 1:]
+    parts = s.split(None, 1)
+    return parts[0], (parts[1] if len(parts) > 1 else "")
+
+
+def _pfx_id(tok):
+    m = re.search(r"\d{15,21}", tok or "")
+    return int(m.group()) if m else None
+
+
+class _PfxResponse:
+    def __init__(self, ix):
+        self._ix = ix
+        self._done = False
+
+    def is_done(self):
+        return self._done
+
+    async def defer(self, *a, **k):
+        self._done = True
+        try:
+            ch = self._ix.channel
+            await ch._state.http.send_typing(ch.id)
+        except Exception:
+            pass
+
+    async def send_message(self, content=None, **kw):
+        self._done = True
+        self._ix._last = await self._ix._send(content, **kw)
+
+    async def edit_message(self, **kw):
+        self._done = True
+        await self._ix.edit_original_response(**kw)
+
+    async def send_modal(self, modal):
+        self._done = True
+        await self._ix._send("ℹ️ This needs a pop-up form - please use the **slash command** (`/`) for it.")
+
+
+class _PfxFollowup:
+    def __init__(self, ix):
+        self._ix = ix
+
+    async def send(self, content=None, **kw):
+        m = await self._ix._send(content, **kw)
+        if self._ix._last is None:
+            self._ix._last = m
+        return m
+
+
+class _PfxInteraction:
+    """Looks like a discord.Interaction to the slash-command code, but answers a normal chat message."""
+    def __init__(self, message, command):
+        self.message = message
+        self.command = command
+        self.user = message.author
+        self.guild = message.guild
+        self.guild_id = message.guild.id if message.guild else None
+        self.channel = message.channel
+        self.channel_id = message.channel.id
+        self.client = bot
+        self.created_at = message.created_at
+        self.locale = None
+        self.namespace = types.SimpleNamespace()
+        self._last = None
+        self.response = _PfxResponse(self)
+        self.followup = _PfxFollowup(self)
+        try:
+            self.permissions = message.channel.permissions_for(message.author)
+        except Exception:
+            self.permissions = discord.Permissions.none()
+
+    async def _send(self, content=None, **kw):
+        eph = bool(kw.pop("ephemeral", False))
+        ok = {"embed", "embeds", "view", "file", "files", "allowed_mentions", "delete_after", "silent",
+              "suppress_embeds", "tts"}
+        kw = {k: v for k, v in kw.items() if k in ok and v is not None}
+        kw["mention_author"] = False
+        if eph and "view" not in kw:
+            kw.setdefault("delete_after", 60)   # no ephemeral replies for text commands -> tidy up after a minute
+        if isinstance(content, str) and len(content) > 2000:
+            content = content[:1990] + "…"
+        try:
+            return await self.message.reply(content, **kw)
+        except discord.HTTPException:
+            kw.pop("mention_author", None)
+            return await self.message.channel.send(content, **kw)
+
+    async def original_response(self):
+        if self._last is None:
+            raise discord.NotFound(types.SimpleNamespace(status=404, reason="no response"), "no original response")
+        return self._last
+
+    async def edit_original_response(self, **kw):
+        kw = {k: v for k, v in kw.items() if k in ("content", "embed", "embeds", "view", "attachments", "allowed_mentions")}
+        if self._last is None:
+            self._last = await self._send(kw.pop("content", None), **kw)
+            return self._last
+        self._last = await self._last.edit(**kw)
+        return self._last
+
+    async def delete_original_response(self):
+        if self._last is not None:
+            await self._last.delete()
+
+
+async def _pfx_convert(p, tok, message):
+    t = p.type
+    T = discord.AppCommandOptionType
+    val = None
+    if p.choices:
+        for c in p.choices:
+            if tok.lower() in (str(c.value).lower(), str(c.name).lower()):
+                val = c.value
+                break
+        if val is None:
+            raise _PfxUsage(f"`{p.display_name}` must be one of: " + ", ".join(f"`{c.value}`" for c in p.choices))
+        return val
+    if t == T.string:
+        return tok
+    if t == T.integer:
+        try:
+            return int(tok)
+        except ValueError:
+            raise _PfxUsage(f"`{p.display_name}` must be a whole number.")
+    if t == T.number:
+        try:
+            return float(tok)
+        except ValueError:
+            raise _PfxUsage(f"`{p.display_name}` must be a number.")
+    if t == T.boolean:
+        if tok.lower() in ("true", "yes", "y", "on", "1", "enable"):
+            return True
+        if tok.lower() in ("false", "no", "n", "off", "0", "disable"):
+            return False
+        raise _PfxUsage(f"`{p.display_name}` must be yes or no.")
+    uid = _pfx_id(tok)
+    g = message.guild
+    if t in (T.user, T.mentionable):
+        if uid is None:
+            raise _PfxUsage(f"`{p.display_name}` must be a @mention or a user ID.")
+        m = g.get_member(uid)
+        if m is None:
+            try:
+                m = await g.fetch_member(uid)
+            except discord.HTTPException:
+                try:
+                    m = await bot.fetch_user(uid)
+                except discord.HTTPException:
+                    raise _PfxUsage(f"I can't find the user `{uid}`.")
+        return m
+    if t == T.channel:
+        ch = g.get_channel(uid) if uid else None
+        if ch is None:
+            raise _PfxUsage(f"`{p.display_name}` must be a #channel mention or ID.")
+        return ch
+    if t == T.role:
+        r = g.get_role(uid) if uid else None
+        if r is None:
+            raise _PfxUsage(f"`{p.display_name}` must be a @role mention or ID.")
+        return r
+    return tok
+
+
+async def _pfx_args(cmd, rest, message):
+    params = list(cmd.parameters)
+    sig = None
+    try:
+        sig = inspect.signature(cmd.callback).parameters
+    except Exception:
+        pass
+    kwargs = {}
+    for idx, p in enumerate(params):
+        if p.type == discord.AppCommandOptionType.attachment:
+            if message.attachments:
+                kwargs[p.name] = message.attachments[0]
+            elif p.required:
+                raise _PfxUsage(f"`{p.display_name}` needs a file attached to your message.")
+            continue
+        if not rest.strip():
+            if p.required:
+                raise _PfxUsage(f"Missing `{p.display_name}`.")
+            continue
+        last = idx == len(params) - 1
+        if last and p.type == discord.AppCommandOptionType.string and not p.choices:
+            tok, rest = rest.strip(), ""
+            if len(tok) >= 2 and tok[0] == tok[-1] == '"':
+                tok = tok[1:-1]
+        else:
+            tok, rest = _pfx_next(rest)
+        val = await _pfx_convert(p, tok, message)
+        ann = str(sig[p.name].annotation) if sig and p.name in sig else ""
+        if p.choices and "Choice" in ann:
+            ch = next((c for c in p.choices if c.value == val), None)
+            if ch is not None:
+                val = app_commands.Choice(name=ch.name, value=ch.value)
+        kwargs[p.name] = val
+    return kwargs
+
+
+def _pfx_usage(cmd, prefix):
+    bits = [f"<{p.display_name}>" if p.required else f"[{p.display_name}]" for p in cmd.parameters]
+    return f"{prefix}{cmd.qualified_name} " + " ".join(bits)
+
+
+async def _pfx_dispatch(message):
+    """Run a text command. Returns True if the message was a command of ours."""
+    if not _PFX_CMDS:
+        return False
+    content = message.content.strip()
+    used = None
+    for p in PREFIXES:
+        if content.lower().startswith(p.lower()):
+            used, rest = p, content[len(p):]
+            break
+    if used is None and bot.user:
+        m = re.match(rf"<@!?{bot.user.id}>\s*", content)
+        if m:
+            used, rest = f"@{bot.user.name} ", content[m.end():]
+    if used is None:
+        return False
+    name, rest = _pfx_next(rest)
+    node = _PFX_CMDS.get(name.lower().replace("-", "_")) or _PFX_CMDS.get(name.lower())
+    if node is None:
+        return False
+    path = name.lower()
+    while isinstance(node, dict):
+        sub, rest = _pfx_next(rest)
+        nxt = node.get(sub.lower().replace("-", "_")) or node.get(sub.lower())
+        if nxt is None:
+            await message.reply(f"Usage: `{used}{path} <{' | '.join(sorted(node))}>`", mention_author=False)
+            return True
+        node, path = nxt, f"{path} {sub.lower()}"
+    ix = _PfxInteraction(message, node)
+    try:
+        await tree.interaction_check(ix)
+        chain = [node] + ([node.parent] if getattr(node, "parent", None) is not None else [])
+        for c in chain:
+            for chk in getattr(c, "checks", []):
+                res = chk(ix)
+                if inspect.isawaitable(res):
+                    res = await res
+                if not res:
+                    raise app_commands.CheckFailure()
+        try:
+            kwargs = await _pfx_args(node, rest, message)
+        except _PfxUsage as u:
+            await message.reply(f"❌ {u}\nUsage: `{_pfx_usage(node, used)}`", mention_author=False)
+            return True
+        await node.callback(ix, **kwargs)
+    except Exception as ex:
+        err = ex if isinstance(ex, app_commands.AppCommandError) else app_commands.CommandInvokeError(node, ex)
+        try:
+            await tree.on_error(ix, err)
+        except Exception as ex2:
+            print("prefix on_error failed:", ex2)
+    return True
+
+
 @bot.event
 async def on_message(message):
-    # Prefix command: -i  (or -i @user) -> Invite log
     if message.author.bot or message.guild is None:
         return
+    try:
+        if PREFIXES and await _pfx_dispatch(message):
+            return
+    except Exception as ex:
+        print("prefix command error:", ex)
+    # Prefix command: -i  (or -i @user) -> Invite log
     parts = message.content.strip().split()
     if not parts or parts[0].lower() != "-i":
         return
